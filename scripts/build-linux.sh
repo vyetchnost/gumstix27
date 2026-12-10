@@ -28,7 +28,10 @@ docker run --rm -it -v "$REPO:/work" -v "$LINUX_WORK:/kwork" -w /kwork/linux "$I
   set -e
   git config --global --add safe.directory '*'
   B=/kwork/build
-  K=\"make -s -j\$(nproc) O=\$B\"
+  # LOCALVERSION= (set, empty): no git-based suffix. Our patches are applied as uncommitted
+  # changes, so the kernel would otherwise call itself 6.18.67-overo-dirty; they are tracked
+  # in the repo instead (patches/linux/).
+  K=\"make -s -j\$(nproc) O=\$B LOCALVERSION=\"
   if [ ! -f \$B/.config ]; then
     \$K omap2plus_defconfig
     scripts/kconfig/merge_config.sh -m -O \$B \$B/.config /work/configs/linux-overo.config > /dev/null
