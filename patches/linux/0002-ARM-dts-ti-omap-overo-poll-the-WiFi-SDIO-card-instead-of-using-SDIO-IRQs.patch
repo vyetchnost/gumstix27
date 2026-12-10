@@ -1,0 +1,35 @@
+ARM: dts: ti: omap: overo: poll the WiFi SDIO card instead of using SDIO IRQs
+
+mmc2 (the W3CBW003C WiFi module) has cap-sdio-irq, but no wake-up interrupt
+for SDIO DAT1 is described. omap_hsmmc then cannot set up its dedicated wake
+IRQ and leaves interrupt mode to the cap-sdio-irq flag; while the controller is
+runtime suspended with its functional clock off, the card's interrupts are
+missed. Firmware command responses are only noticed when the next request wakes
+the controller, so libertas commands time out:
+
+  libertas_sdio mmc1:0001:1 wlan0: command 0x0006 timed out
+  libertas_sdio mmc1:0001:1 wlan0: Received CMD_RESP with invalid sequence 11 (expected 12)
+
+Drop cap-sdio-irq so the MMC core polls the card. With it, scanning and
+association work. A dedicated wake-up interrupt (DAT1 through the padconf wake
+path) would allow interrupt mode again; that is left for later.
+
+Tested on a Gumstix Overo Fire (OMAP3530 ES3.1) on a Tobi, Linux 6.18.67.
+
+diff --git a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+index dde53b9eb..19b8afdb4 100644
+--- a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
++++ b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+@@ -182,7 +182,11 @@ &mmc2 {
+ 	vmmc-supply = <&w3cbw003c_npoweron>;
+ 	vqmmc-supply = <&w3cbw003c_wifi_nreset>;
+ 	bus-width = <4>;
+-	cap-sdio-irq;
++	/*
++	 * No cap-sdio-irq: without a wake-up interrupt for SDIO DAT1, omap_hsmmc
++	 * misses card interrupts while runtime suspended, and libertas commands
++	 * time out. Let the MMC core poll the card instead.
++	 */
+ 	non-removable;
+ };
+ 

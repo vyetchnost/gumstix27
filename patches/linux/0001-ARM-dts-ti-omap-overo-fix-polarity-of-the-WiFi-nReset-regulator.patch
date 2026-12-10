@@ -1,0 +1,28 @@
+ARM: dts: ti: omap: overo: fix polarity of the WiFi nReset regulator
+
+The W3CBW003C WiFi module's nReset line (gpio_16) is modelled as a fixed
+regulator used as vqmmc of mmc2, but without enable-active-high. A fixed
+regulator without that property is active low ("enforce active low on GPIO
+handle"), so when the MMC core enables vqmmc to power up the card it drives
+nReset low and holds the module in reset for the whole initialisation:
+
+  mmc1: Failed to initialize a non-removable card
+
+Add enable-active-high, so enabling the regulator releases nReset. With it the
+SDIO card is detected, libertas_sdio loads the sd8686 firmware and wlan0
+appears.
+
+Tested on a Gumstix Overo Fire (OMAP3530 ES3.1) on a Tobi, Linux 6.18.67.
+
+diff --git a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+index 2793821b2..dde53b9eb 100644
+--- a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
++++ b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+@@ -70,6 +70,7 @@ w3cbw003c_wifi_nreset: regulator-w3cbw003c-wifi-nreset {
+ 		regulator-min-microvolt = <3300000>;
+ 		regulator-max-microvolt = <3300000>;
+ 		gpio = <&gpio1 16 GPIO_ACTIVE_HIGH>;		/* gpio_16: WiFi nReset */
++		enable-active-high;
+ 		startup-delay-us = <10000>;
+ 	};
+ };
