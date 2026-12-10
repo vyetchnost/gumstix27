@@ -1,0 +1,138 @@
+#!/bin/bash
+# Runs inside the gumstix27-rootfs container (started by scripts/build-card.sh).
+# Builds a Debian armhf root filesystem, installs our kernel, and assembles a bootable
+# SD card image for the Overo + Tobi. Everything is staged on the container's own
+# (Linux) filesystem; only the cache tarball and the final image land in /work/out.
+set -euo pipefail
+
+. /work/configs/card.conf
+OUT=/work/out
+L=$OUT/linux
+U=$OUT/u-boot
+IMG=$OUT/overo-$DEBIAN_SUITE.img
+R=/tmp/rootfs
+S=/tmp/stage
+
+for f in "$L/boot/zImage" "$L/boot/omap3-overo-tobi.dtb" "$L/modules.tar.gz" "$L/release" \
+         "$L/config" "$U/xloader/u-boot.bin" "$U/MLO" "$U/u-boot.img"; do
+  [ -f "$f" ] || { echo "Missing $f: run scripts/build-uboot.sh and scripts/build-linux.sh first" >&2; exit 1; }
+done
+RELEASE=$(cat "$L/release")
+
+# --- 1. Base root filesystem (cached; rebuilt when suite, mirror or package list change) ---
+KEY=$(printf '%s\n' "$DEBIAN_SUITE" "$DEBIAN_MIRROR" "$DEBIAN_COMPONENTS" $PACKAGES | sha256sum | cut -c1-12)
+CACHE=$OUT/cache/rootfs-$DEBIAN_SUITE-armhf-$KEY.tar
+if [ ! -f "$CACHE" ]; then
+  # arch-test runs a tiny armhf program; emulation through binfmt (qemu) counts.
+  if ! arch-test armhf > /tmp/arch-test.log 2>&1; then
+    cat /tmp/arch-test.log >&2
+    echo "This Docker VM cannot run 32-bit ARM (armhf) programs, which the Debian installer
+needs. Register the emulator once, then run scripts/build-card.sh again:
+  docker run --privileged --rm tonistiigi/binfmt --install arm" >&2
+    exit 1
+  fi
+  echo "== Building the Debian $DEBIAN_SUITE armhf base (cached as $(basename "$CACHE"))"
+  mkdir -p "$OUT/cache"
+  mmdebstrap --mode=root --architectures=armhf --variant=minbase \
+    --components="$DEBIAN_COMPONENTS" \
+    --include="$(echo $PACKAGES | tr ' ' ',')" \
+    --customize-hook='chroot "$1" systemctl enable systemd-networkd' \
+    --format=tar \
+    "$DEBIAN_SUITE" "$CACHE.part" "$DEBIAN_MIRROR"
+  mv "$CACHE.part" "$CACHE"
+fi
+
+echo "== Unpacking the base"
+rm -rf "$R" "$S"
+mkdir -p "$R" "$S"
+tar -xpf "$CACHE" -C "$R" --numeric-owner
+
+# --- 2. Our settings ---
+echo "== Configuring ($HOSTNAME, kernel $RELEASE)"
+echo "$HOSTNAME" > "$R/etc/hostname"
+cat > "$R/etc/hosts" <<EOF
+127.0.0.1	localhost
+127.0.1.1	$HOSTNAME
+::1		localhost ip6-localhost ip6-loopback
+EOF
+
+mkdir -p "$R/boot/firmware"
+cat > "$R/etc/fstab" <<EOF
+/dev/mmcblk0p2	/		ext4	defaults,noatime	0 1
+/dev/mmcblk0p1	/boot/firmware	vfat	defaults,noatime,nofail	0 2
+EOF
+
+mkdir -p "$R/etc/systemd/network"
+{
+  echo "[Match]"
+  echo "Driver=smsc911x"
+  echo
+  echo "[Network]"
+  echo "Address=$ETH_ADDRESS"
+  [ -n "$ETH_GATEWAY" ] && echo "Gateway=$ETH_GATEWAY"
+  [ -n "$ETH_DNS" ] && echo "DNS=$ETH_DNS"
+  echo "DHCP=ipv4"
+} > "$R/etc/systemd/network/10-tobi-ethernet.network"
+
+# Files that are the same on every card (serial autologin and the like). Copy file by file
+# as root:root 0644 (0755 if executable): the overlay comes from the Mac with its owner and
+# modes, and copying directories over the root filesystem would stamp those onto / and /etc.
+OV=/work/configs/rootfs-overlay
+(cd "$OV" && find . -type f) | while read -r f; do
+  mode=0644; [ -x "$OV/$f" ] && mode=0755
+  install -D -o root -g root -m $mode "$OV/$f" "$R/${f#./}"
+done
+
+if [ -n "${SSH_PUBKEY:-}" ]; then
+  install -d -m 700 "$R/root/.ssh"
+  printf '%s\n' "$SSH_PUBKEY" > "$R/root/.ssh/authorized_keys"
+  chmod 600 "$R/root/.ssh/authorized_keys"
+fi
+
+# Kernel modules: the tarball holds lib/modules/<release>; Debian's /lib is a link to usr/lib.
+tar -xzf "$L/modules.tar.gz" -C "$R/usr"
+depmod -b "$R" "$RELEASE"
+cp "$L/config" "$R/boot/config-$RELEASE"
+
+# --- 3. Boot partition (FAT32): bootloaders, kernel, device trees, U-Boot settings ---
+# MLO + u-boot.img are for later, when the boot ROM loads them from the card (after the
+# X-Loader in NAND is erased). Today the NAND X-Loader loads u-boot.bin (linked at
+# 0x80008000), which reads uEnv.txt and boots the kernel from this partition.
+cat > "$S/uEnv.txt" <<EOF
+console=ttyS2,115200n8
+ethaddr=$ETHADDR
+fdtfile=omap3-overo-tobi.dtb
+optargs=
+uenvcmd=setenv bootargs console=\${console} root=/dev/mmcblk0p2 rw rootfstype=ext4 rootwait \${optargs}; fatload mmc 0:1 \${loadaddr} zImage; fatload mmc 0:1 \${fdtaddr} \${fdtfile}; bootz \${loadaddr} - \${fdtaddr}
+EOF
+
+BOOT_START=2048                                   # sectors: 1 MiB
+BOOT_SECTORS=$((BOOT_SIZE_MIB * 2048))
+ROOT_START=$((BOOT_START + BOOT_SECTORS))
+ROOT_SECTORS=$((IMAGE_SIZE_MIB * 2048 - ROOT_START))
+
+truncate -s $((BOOT_SECTORS * 512)) "$S/boot.vfat"
+mkfs.vfat -F 32 -n BOOT -h $BOOT_START "$S/boot.vfat" > /dev/null
+# MLO first, so it is the first and contiguous file (OMAP3 boot ROM requirement).
+mcopy -i "$S/boot.vfat" "$U/MLO" "$U/u-boot.img" "$U/xloader/u-boot.bin" \
+  "$L/boot/zImage" "$L"/boot/*.dtb "$S/uEnv.txt" ::
+
+echo "== Root filesystem (ext4, $((ROOT_SECTORS / 2048)) MiB)"
+mke2fs -q -F -t ext4 -L rootfs -d "$R" "$S/root.ext4" $((ROOT_SECTORS / 2))k
+
+# --- 4. Card image ---
+rm -f "$IMG"
+truncate -s ${IMAGE_SIZE_MIB}M "$IMG"
+sfdisk -q "$IMG" <<EOF
+label: dos
+$BOOT_START,$BOOT_SECTORS,c,*
+$ROOT_START,$ROOT_SECTORS,83
+EOF
+dd if="$S/boot.vfat" of="$IMG" bs=512 seek=$BOOT_START conv=notrunc status=none
+dd if="$S/root.ext4" of="$IMG" bs=512 seek=$ROOT_START conv=notrunc status=none
+
+echo "== Done"
+mdir -i "$S/boot.vfat" ::
+sfdisk -l "$IMG"
+du -sh "$R" | sed 's/^/root filesystem contents: /'
+ls -lh "$IMG"
