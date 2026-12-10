@@ -16,7 +16,8 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | WiFi (Marvell 88W8686, libertas) | ✓ | ✓ after two device-tree fixes |
 | Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ `btattach` on ttyS1 at boot |
 | Audio (TWL4030) | ✓ | driver loads, not tested yet |
-| Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | omapdrm loads; no monitor connected yet |
+| Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ text console on an HDMI monitor (plain HDMI cable) |
+| USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboards and mice need a USB 2.0 hub |
 
 The NAND still holds the original 2010–2011 software, untouched. The board's boot ROM tries
 the SD card before NAND, so the new stack boots entirely from the card.
@@ -195,6 +196,26 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
 `00:19:88:0B:1A:56`; its reset line is fine. A scan found the headphones and a TV.
 `overo-bluetooth.service` (in `configs/rootfs-overlay/`) runs it at boot.
 
+#### Display and USB
+
+- **Display**: a plain HDMI cable from the Tobi to an HDMI monitor works. The connector carries
+  DVI from the TFP410, so there's no audio. omapdrm brought up the console, with a login on `tty1`.
+  Root has no password on the card (serial autologin and SSH keys only), so set one with
+  `passwd` to log in at the monitor.
+- **Resolution**: the monitor's EDID is read over the cable (`connected`, 1920×1080 down to
+  640×480), and omapdrm picked **1920×1080 at 60 Hz** (148.5 MHz pixel clock), which the
+  monitor displayed fine. Scanning out 1080p60 reads about 500 MB/s from memory, a large share
+  of this board's DDR bandwidth, so the console now runs at 1280×720@60:
+  `optargs=video=DVI-D-1:1280x720@60` in `/boot/firmware/uEnv.txt` (connector name from
+  `ls /sys/class/drm/`; active mode in `/sys/kernel/debug/dri/0/state`).
+- **USB HOST port**: works, but **only for high-speed (USB 2.0) devices**. A flash drive
+  enumerated at once; a wireless keyboard/mouse dongle (low/full speed) did not appear at all.
+  The port is the OMAP3's EHCI through a ULPI PHY, with no companion controller for slower
+  devices (the same rule as the BeagleBoard). Put a USB 2.0 hub in between, or use the
+  mini-USB OTG port (MUSB handles all speeds).
+- The kernel builds with `LOCALVERSION=` so the release stays `6.18.67-overo`; otherwise our
+  patches, applied as uncommitted changes, make it `6.18.67-overo-dirty`.
+
 ---
 
 ## Debugging notes worth keeping
@@ -212,8 +233,10 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
 
 ## Open items
 
-- [ ] Display: try the HDMI monitor with a plain HDMI cable (the port carries DVI; no audio;
-      OMAP3530 tops out around 1280×720 / 1024×768 at 60 Hz).
+- [x] Display: works with an HDMI monitor and a plain HDMI cable.
+- [x] Display resolution: 1080p60 works; set to 1280×720@60 with `video=` in `uEnv.txt`.
+- [ ] Card build: an `OPTARGS` setting in `configs/card.conf` (for `video=` and the like).
+- [ ] Keyboard/mouse: through a USB 2.0 hub on HOST, or the OTG port once the adapter arrives.
 - [ ] Wireless regulatory database: the kernel rejects Debian's signed `regulatory.db`.
 - [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
 - [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
