@@ -1,0 +1,34 @@
+net: smc911x: program the chip with ethaddr again in non-DM mode
+
+Since the v2020.07 rework ("net: smc911x: Pass around driver private data"),
+smc911x_handle_mac_address() writes priv->enetaddr into the MAC address
+registers. In non-DM mode priv->enetaddr is only filled by the EEPROM probe
+in smc911x_initialize(); the address the net core takes from the ethaddr
+environment variable lives in dev->enetaddr and is never copied over.
+
+On the Gumstix Overo + Tobi this leaves 00:00:00:00:00:00 or
+ff:ff:ff:ff:00:00 in the chip. Frames go out with the right source address
+(the net core writes it), but the RX filter drops unicast replies, so ARP,
+ping and DHCP offers never arrive.
+
+Copy dev->enetaddr into priv->enetaddr before initialising the chip.
+
+diff --git a/drivers/net/smc911x.c b/drivers/net/smc911x.c
+index 9d2790e5..9164cf85 100644
+--- a/drivers/net/smc911x.c
++++ b/drivers/net/smc911x.c
+@@ -439,6 +439,14 @@ static int smc911x_init(struct eth_device *dev, bd_t *bd)
+ {
+ 	struct smc911x_priv *priv = container_of(dev, struct smc911x_priv, dev);
+ 
++	/*
++	 * The net core keeps the address from the environment (ethaddr) in
++	 * dev->enetaddr. Program the chip with that one, as before v2020.07;
++	 * otherwise the RX address filter holds whatever the EEPROM probe
++	 * left in priv->enetaddr and unicast frames to us are dropped.
++	 */
++	memcpy(priv->enetaddr, dev->enetaddr, sizeof(priv->enetaddr));
++
+ 	return smc911x_init_common(priv);
+ }
+ 

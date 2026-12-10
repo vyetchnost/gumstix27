@@ -1,0 +1,4 @@
+# Kernel source pinned for this project (read by scripts/get-linux.sh and scripts/build-linux.sh).
+# 6.18 is a longterm (LTS) series; bump LINUX_TAG to pick up its stable updates.
+LINUX_REPO=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+LINUX_TAG=v6.18.67
