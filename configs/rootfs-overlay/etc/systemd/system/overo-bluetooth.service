@@ -1,0 +1,13 @@
+[Unit]
+Description=Attach the Overo's CSR Bluetooth chip on ttyS1
+Requires=dev-ttyS1.device
+After=dev-ttyS1.device
+Before=bluetooth.service
+
+[Service]
+# H4 at 115200 baud: the chip's address and version read back correctly this way.
+ExecStart=/usr/bin/btattach -B /dev/ttyS1 -S 115200
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

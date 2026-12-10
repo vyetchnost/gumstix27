@@ -82,6 +82,9 @@ OV=/work/configs/rootfs-overlay
   mode=0644; [ -x "$OV/$f" ] && mode=0755
   install -D -o root -g root -m $mode "$OV/$f" "$R/${f#./}"
 done
+# Enable our services (what "systemctl enable" would link).
+mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/overo-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/"
 
 if [ -n "${SSH_PUBKEY:-}" ]; then
   install -d -m 700 "$R/root/.ssh"
