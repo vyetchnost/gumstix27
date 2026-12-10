@@ -1,0 +1,223 @@
+# Gumstix Overo Fire + Tobi: bring-up journey
+
+A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bluetooth)
+on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
+U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
+
+## Where it stands (2026-12-10)
+
+| | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
+|---|---|---|
+| Bootloader | X-Loader 1.5.0, U-Boot 2010.09 / 2011.09 | U-Boot SPL + U-Boot 2020.07, with an Ethernet fix |
+| Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + two device-tree fixes |
+| Userspace | Ångström 2010.7 / 2011.03 | Debian 13 trixie armhf |
+| Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
+| Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP |
+| WiFi (Marvell 88W8686, libertas) | ✓ | ✓ after two device-tree fixes |
+| Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ `btattach` on ttyS1 at boot |
+| Audio (TWL4030) | ✓ | driver loads, not tested yet |
+| Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | omapdrm loads; no monitor connected yet |
+
+The NAND still holds the original 2010–2011 software, untouched. The board's boot ROM tries
+the SD card before NAND, so the new stack boots entirely from the card.
+
+## Repo layout
+
+| Path | What |
+|---|---|
+| `scripts/backup-overo.sh` | Back up the board (identity, every NAND partition, the 2010 rootfs as files) over SSH |
+| `scripts/build-uboot.sh` | Build U-Boot (submodule `u-boot/`, branch `overo` on v2020.07) in Docker |
+| `scripts/get-linux.sh` | Fetch the pinned kernel (`configs/linux.version`) and apply `patches/linux/` |
+| `scripts/build-linux.sh` | Build zImage, device trees and modules in Docker |
+| `scripts/build-card.sh` | Build a bootable Debian SD card image, `out/overo-trixie.img` |
+| `scripts/mksdimg.sh` | Make an SD card image from the 2012 stock Ångström release |
+| `configs/` | Kernel config fragment, card settings, files added to the root filesystem |
+| `patches/` | Our U-Boot and Linux patches |
+| `docker/` | Build environments (Ubuntu 24.04 + GCC 13 cross toolchain; Debian trixie for the rootfs) |
+
+The kernel source, its build tree and modules live on a separate **case-sensitive APFS volume**
+(`/Volumes/gumstix-linux`): the kernel has files and modules whose names differ only in case
+(`xt_DSCP.c` / `xt_dscp.c`), which the Mac's default volume cannot hold.
+
+## Rebuilding everything
+
+```sh
+scripts/build-uboot.sh       # out/u-boot/MLO, u-boot.img
+scripts/get-linux.sh         # once, or after changing LINUX_TAG or patches
+scripts/build-linux.sh       # out/linux/boot/zImage, *.dtb, modules.tar.gz
+scripts/build-card.sh        # out/overo-trixie.img (Debian base cached in out/cache/)
+
+diskutil list                                  # find the card: check the size!
+diskutil unmountDisk /dev/diskN
+sudo dd if=out/overo-trixie.img of=/dev/rdiskN bs=4m status=progress
+diskutil eject /dev/diskN
+```
+
+---
+
+## The journey
+
+### 2026-12-05: planning, before the COM arrived
+
+- Inventoried the 2012 Gumstix release (Ångström 2011.03, kernel 3.0, U-Boot 2011.09, X-Loader).
+  All ten files matched `md5sum.txt`.
+- The Gumstix `mk2partsd` script no longer works: it is Linux-only and uses `sfdisk` geometry
+  options removed from util-linux years ago. Wrote `mksdimg.sh`, which builds a card image
+  without loop devices.
+- Surveyed the modern options:
+  - **Linux**: mainline still ships `omap3-overo-tobi.dts`.
+  - **U-Boot**: Overo support was removed in **v2020.10** (commit `ed3294d6d1f9`, 2020-07-07),
+    not for any hardware or security reason but because the board missed the driver-model
+    (DM) conversion deadlines and nobody did the work. **v2020.07** is the last release with it,
+    and it built cleanly with GCC 13.
+  - **Userspace**: Debian's armhf port still supports the Cortex-A8.
+- Found the [open PowerVR SGX driver project](https://github.com/The1TrueJoe/powervr_sgx):
+  SGX530 is in bring-up there; the OMAP3530 has an older core revision (1.2.1) than their
+  OMAP3630 test board (1.2.5), so this board could be a useful second data point later.
+
+### 2026-12-09: first boots on the stock software
+
+- **Tobi checks**: power supply and RTC battery good; the FTDI console enumerates over USB on
+  its own power.
+- **From NAND**: X-Loader 1.5.0 (2011) → U-Boot 2010.09 → Linux 2.6.34 → Ångström 2010.7,
+  rootfs on JFFS2. Ethernet, WiFi, Bluetooth and audio all came up. The NAND showed ECC errors
+  and JFFS2 CRC failures: 14 years of bit fade. Treat it as fragile.
+- **From SD**: card image built from the 2012 release (on the Raspberry Pi 4; the workspace that
+  first tried could not keep the rootfs symlinks). Kernel 3.0 and Ångström 2011.03 booted fine.
+- **SSH**: the board's 2011 OpenSSH offers only `ssh-rsa` host keys and SHA-1 key exchange.
+  Modern clients need, for this host only:
+
+  ```
+  Host overo
+      HostKeyAlgorithms +ssh-rsa
+      PubkeyAcceptedAlgorithms +ssh-rsa
+      KexAlgorithms +diffie-hellman-group14-sha1
+  ```
+- WiFi (libertas, sd8686 firmware 9.70.7p0) connected; Bluetooth scan found headphones in
+  pairing mode. Bluetooth 2.0 cannot see Bluetooth Low Energy devices at all.
+- **Hardware caveat**: WiFi came and went until a u.fl antenna connector was pressed. Keep
+  antenna cables free of strain and support the COM; suspect the hardware first if a radio
+  disappears.
+
+### 2026-12-10: backup, U-Boot, Linux 6.18, Debian
+
+#### Backup
+
+`scripts/backup-overo.sh` saved board identity, all five NAND partitions and the 2010 rootfs as
+files (26,497 files) to `backups/` (not in git). Verified:
+
+- the X-Loader's four redundant copies are identical and carry the right banner;
+- the U-Boot dump carries `U-Boot 2010.09 (Oct 20 2010 - 10:11:49)`;
+- the kernel uImage's header and data CRCs check out.
+
+Die ID: `48220004000000000403d0a31900900b`. The rootfs read ran at about 120 kB/s (73 minutes).
+
+> Bug found on the way: `ssh` inside a `while read` loop ate the loop's input, so the first
+> backup stopped after one partition. Fixed with `< /dev/null`.
+
+#### U-Boot 2020.07
+
+- Built in Docker; first tested **without touching NAND**, by loading it from the old U-Boot:
+  `fatload mmc 0 0x80800000 u2020.bin; go 0x80800000`. It booted the 2012 kernel (after
+  `setenv mmcrootfstype ext3`, since its default is ext4).
+- **Ethernet bug in U-Boot 2020.07**: TX worked, RX never did; the driver printed
+  `MAC 00:00:00:00:00:00` or `ff:ff:ff:ff:00:00`. tcpdump on the Pi showed the board's ARP
+  requests with the right source address and the Pi's replies going unanswered. Cause: the
+  v2020.07 rework of `drivers/net/smc911x.c` ("Pass around driver private data") programs the
+  chip with `priv->enetaddr`, which in non-DM mode never receives `ethaddr`. So the chip's RX
+  filter holds garbage and drops unicast replies. Never fixed upstream: Overo was removed one
+  release later, and the non-DM code in 2022. Fix:
+  [`patches/u-boot/0001-…`](../patches/u-boot/0001-net-smc911x-program-the-chip-with-ethaddr-in-non-DM-mode.patch),
+  committed on the submodule's `overo` branch.
+- Also built a variant linked at `0x80008000` (`out/u-boot/xloader/u-boot.bin`), where the 2011
+  X-Loader jumps (confirmed by disassembling its NAND copy). It turned out not to be needed
+  (see below), but it's kept as a fallback.
+- The build showed a false `-dirty`: git inside Docker sees different file owners and inodes
+  than the Mac recorded, and U-Boot's `setlocalversion` doesn't refresh the index. Fixed by
+  refreshing a throwaway copy of the index (`GIT_INDEX_FILE`).
+
+#### Linux 6.18.67
+
+- `omap2plus_defconfig` covers the board. Our additions are in `configs/linux-overo.config`:
+  the `-overo` version suffix and `CONFIG_DYNAMIC_DEBUG`.
+- **First boot stalled at 0.4 s, inside `__omap_hwmod_setup_all`.** `initcall_debug` and
+  `omap_hwmod.dyndbg=+p` showed the last step as `mmc3: disabling clocks`. The culprit was
+  **`earlycon`**: it writes to UART3 and busy-waits for the UART to be ready, and module setup
+  apparently cuts a clock it depends on, so it spins forever. Without `earlycon` the same
+  kernel boots straight through. (A missing `stdout-path` in the Overo DT was a suspect but
+  turned out not to matter.) **Rule: don't use `earlycon` on this board.**
+- A liveness check that doesn't depend on the console proved useful: `ip=192.168.2.3:::255.255.255.0::eth0:off`
+  on the kernel command line, plus `ping` from the Pi.
+- Booted the old ext3 rootfs with `init=/bin/sh`: serial, SD (high speed), Ethernet (MAC read
+  from the chip), TWL4030 and I2C all fine.
+- Note: 6.18 uses BCH8 ECC and a different NAND partition layout than the 2010 software.
+  **Don't write NAND from this kernel** while the old contents matter.
+
+#### Debian 13 card
+
+- `scripts/build-card.sh` builds the root filesystem with `mmdebstrap` in a Debian trixie
+  container. armhf maintainer scripts run under Docker Desktop's QEMU binfmt. The rootfs is
+  packed into ext4 with `mke2fs -d`, never touching the Mac's filesystem.
+- Boot partition (FAT32): `MLO`, `u-boot.img`, `zImage`, device trees and `uEnv.txt`. The
+  kernel is loaded with `fatload`, so U-Boot never needs to read ext4 and kernels can be
+  updated by copying files.
+- **The board's boot ROM loads `MLO` from the SD card before NAND.** So the new U-Boot SPL
+  runs straight from the card, and the NAND X-Loader is simply ignored. No NAND changes needed.
+- First boot reached a login, but dbus and networkd failed with "Permission denied" on `/etc`.
+  Cause: copying the rootfs overlay with `cp -a` stamped the Mac's owner (uid 501) and
+  `0700` permissions onto `/` and `/etc`. Fixed: the overlay is now installed file by file
+  as root:root 0644.
+- The TWL4030 RTC still held January 2012; `timedatectl set-time` sets both clocks
+  (`hwclock` is in `util-linux-extra` on trixie, now in the package list).
+
+#### WiFi on 6.18: two device-tree bugs
+
+1. **`mmc1: Failed to initialize a non-removable card`.** The W3CBW003C's nReset (gpio_16) is a
+   fixed regulator used as `vqmmc`, defined without `enable-active-high`. So "enabled" means
+   driven low: the MMC core held the module in reset exactly while probing it. Confirmed by
+   adding the property from U-Boot (`fdt set /regulator-w3cbw003c-wifi-nreset enable-active-high`):
+   `wlan0` appeared. Fix:
+   [`patches/linux/0001-…`](../patches/linux/0001-ARM-dts-ti-omap-overo-fix-polarity-of-the-WiFi-nReset-regulator.patch).
+2. **`command 0x0006 timed out` … `Received CMD_RESP with invalid sequence`.** `cap-sdio-irq` is
+   set but no wake-up interrupt for SDIO DAT1 is described, so `omap_hsmmc` misses the card's
+   interrupts while runtime suspended, and responses arrive late. Removing `cap-sdio-irq`
+   (polling mode) fixed scanning. Fix:
+   [`patches/linux/0002-…`](../patches/linux/0002-ARM-dts-ti-omap-overo-poll-the-WiFi-SDIO-card-instead-of-using-SDIO-IRQs.patch).
+   A proper DAT1 wake-up interrupt would allow interrupt mode again: future work.
+
+With both, the board joined the home WiFi by DHCP and reached the internet. Setup used
+`wpa_supplicant@wlan0` with `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` and a systemd-networkd
+`.network` file with `DHCP=yes`.
+
+#### Bluetooth on 6.18
+
+`btattach -B /dev/ttyS1 -S 115200` (H4) brought the CSR chip up with its original address,
+`00:19:88:0B:1A:56`; its reset line is fine. A scan found the headphones and a TV.
+`overo-bluetooth.service` (in `configs/rootfs-overlay/`) runs it at boot.
+
+---
+
+## Debugging notes worth keeping
+
+- **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
+  *before* power-on.
+- **Chainloading a U-Boot**: `dcache off; mmc rescan; fatload mmc 0 0x80800000 u2020.bin; go 0x80800000`.
+- **Device-tree experiments without rebuilding**: add `fdt addr ${fdtaddr}; fdt resize 512; fdt set …`
+  or `fdt rm …` before `bootz` in `uEnv.txt`'s `uenvcmd`. Keep a `uEnv.txt.orig`.
+- **Dynamic debug** is on in our kernel: e.g. `omap_hwmod.dyndbg=+p` on the command line, or
+  `echo 'module mmc_core +p' > /sys/kernel/debug/dynamic_debug/control` at runtime. The latter
+  logs every SD command, root filesystem included, and floods the log, so turn it off again.
+- **`btattach` stays in the foreground** by design; it holds the line discipline.
+- `head -2 /sys/kernel/debug/mmc1/regs` shows whether the WiFi controller polls or uses interrupts.
+
+## Open items
+
+- [ ] Display: try the HDMI monitor with a plain HDMI cable (the port carries DVI; no audio;
+      OMAP3530 tops out around 1280×720 / 1024×768 at 60 Hz).
+- [ ] Wireless regulatory database: the kernel rejects Debian's signed `regulatory.db`.
+- [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
+- [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
+- [ ] SDIO DAT1 wake-up interrupt for interrupt-mode WiFi.
+- [ ] Send the two WiFi device-tree fixes upstream.
+- [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
+- [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
