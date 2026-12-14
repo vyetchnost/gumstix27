@@ -204,8 +204,19 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
   `passwd` to log in at the monitor.
 - **Resolution**: the monitor's EDID is read over the cable (`connected`, 1920×1080 down to
   640×480), and omapdrm picked **1920×1080 at 60 Hz** (148.5 MHz pixel clock), which the
-  monitor displayed fine. Scanning out 1080p60 reads about 500 MB/s from memory, a large share
-  of this board's DDR bandwidth, so the console now runs at 1280×720@60:
+  monitor displayed fine. The display controller reads every frame from memory: at 32 bits
+  per pixel (`/sys/class/graphics/fb0/bits_per_pixel`) that is ~498 MB/s for 1080p60 vs
+  ~221 MB/s for 720p60. Measured with `mbw -n 5 64` on an idle board (load average ≤ 0.6,
+  console only), CPU memory copies are clearly slower at 1080p60:
+
+  | mbw method | 720p60 (two runs) | 1080p60 | Change |
+  |---|---|---|---|
+  | MEMCPY | 181 MiB/s | 139 MiB/s | −23% |
+  | DUMB | 170 MiB/s | 138 MiB/s | −19% |
+  | MCBLOCK | 231 MiB/s | 194 MiB/s (median) | −16% |
+
+  Repeat runs agree within 1–3%. Runs started right after boot, or disturbed by background
+  work, read lower; check `uptime` first. So the console now runs at 1280×720@60:
   `optargs=video=DVI-D-1:1280x720@60` in `/boot/firmware/uEnv.txt` (connector name from
   `ls /sys/class/drm/`; active mode in `/sys/kernel/debug/dri/0/state`).
 - **USB HOST port**: works, but **only for high-speed (USB 2.0) devices**. A flash drive
@@ -235,8 +246,13 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
 
 - [x] Display: works with an HDMI monitor and a plain HDMI cable.
 - [x] Display resolution: 1080p60 works; set to 1280×720@60 with `video=` in `uEnv.txt`.
-- [ ] Card build: an `OPTARGS` setting in `configs/card.conf` (for `video=` and the like).
-- [ ] Keyboard/mouse: through a USB 2.0 hub on HOST, or the OTG port once the adapter arrives.
+- [x] Card build: `OPTARGS` in `configs/card.conf` (default `video=DVI-D-1:1280x720@60`),
+      written to `uEnv.txt` as `optargs`.
+- [x] Keyboard/mouse: work through a USB 2.0 hub on the HOST port (tested on the console).
+- [ ] OTG port: test the mini-USB OTG port (MUSB) with an OTG adapter.
+- [x] Measure the display's memory-bandwidth cost: copies 16–23% slower at 1080p60 than 720p60.
+- [ ] WiFi polling costs CPU: `ksdioirqd/mmc1` ~7% in `top` (seen with SSH connected).
+      Try interrupt mode with the mmc2 controller kept out of runtime suspend.
 - [ ] Wireless regulatory database: the kernel rejects Debian's signed `regulatory.db`.
 - [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
 - [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.

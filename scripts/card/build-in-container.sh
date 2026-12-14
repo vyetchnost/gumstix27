@@ -105,7 +105,7 @@ cat > "$S/uEnv.txt" <<EOF
 console=ttyS2,115200n8
 ethaddr=$ETHADDR
 fdtfile=omap3-overo-tobi.dtb
-optargs=
+optargs=${OPTARGS:-}
 uenvcmd=setenv bootargs console=\${console} root=/dev/mmcblk0p2 rw rootfstype=ext4 rootwait \${optargs}; fatload mmc 0:1 \${loadaddr} zImage; fatload mmc 0:1 \${fdtaddr} \${fdtfile}; bootz \${loadaddr} - \${fdtaddr}
 EOF
 
