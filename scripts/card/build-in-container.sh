@@ -20,7 +20,7 @@ done
 RELEASE=$(cat "$L/release")
 
 # --- 1. Base root filesystem (cached; rebuilt when suite, mirror or package list change) ---
-KEY=$(printf '%s\n' "$DEBIAN_SUITE" "$DEBIAN_MIRROR" "$DEBIAN_COMPONENTS" $PACKAGES | sha256sum | cut -c1-12)
+KEY=$(printf '%s\n' "$DEBIAN_SUITE" "$DEBIAN_MIRROR" "$DEBIAN_COMPONENTS" "${LOCALE:-}" $PACKAGES | sha256sum | cut -c1-12)
 CACHE=$OUT/cache/rootfs-$DEBIAN_SUITE-armhf-$KEY.tar
 if [ ! -f "$CACHE" ]; then
   # arch-test runs a tiny armhf program; emulation through binfmt (qemu) counts.
@@ -37,6 +37,7 @@ needs. Register the emulator once, then run scripts/build-card.sh again:
     --components="$DEBIAN_COMPONENTS" \
     --include="$(echo $PACKAGES | tr ' ' ',')" \
     --customize-hook='chroot "$1" systemctl enable systemd-networkd' \
+    --customize-hook="if [ -n '${LOCALE:-}' ]; then sed -i 's/^# *${LOCALE:-x} /${LOCALE:-x} /' \"\$1/etc/locale.gen\" && chroot \"\$1\" locale-gen && echo 'LANG=${LOCALE:-}' > \"\$1/etc/default/locale\"; fi" \
     --format=tar \
     "$DEBIAN_SUITE" "$CACHE.part" "$DEBIAN_MIRROR"
   mv "$CACHE.part" "$CACHE"

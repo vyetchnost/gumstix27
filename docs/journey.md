@@ -4,20 +4,20 @@ A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bl
 on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
 U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
-## Where it stands (2026-12-10)
+## Where it stands (2026-12-14)
 
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
 |---|---|---|
 | Bootloader | X-Loader 1.5.0, U-Boot 2010.09 / 2011.09 | U-Boot SPL + U-Boot 2020.07, with an Ethernet fix |
-| Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + two device-tree fixes |
+| Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + a WiFi device-tree fix |
 | Userspace | Ångström 2010.7 / 2011.03 | Debian 13 trixie armhf |
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
 | Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP |
-| WiFi (Marvell 88W8686, libertas) | ✓ | ✓ after two device-tree fixes |
+| WiFi (Marvell 88W8686, libertas) | ✓ | ✓ nReset fix + SDIO interrupts with the controller kept awake; 7–9 Mbit/s |
 | Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ `btattach` on ttyS1 at boot |
 | Audio (TWL4030) | ✓ | driver loads, not tested yet |
-| Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ text console on an HDMI monitor (plain HDMI cable) |
-| USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboards and mice need a USB 2.0 hub |
+| Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
+| USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
 
 The NAND still holds the original 2010–2011 software, untouched. The board's boot ROM tries
 the SD card before NAND, so the new stack boots entirely from the card.
@@ -182,9 +182,8 @@ Die ID: `48220004000000000403d0a31900900b`. The rootfs read ran at about 120 kB/
 2. **`command 0x0006 timed out` … `Received CMD_RESP with invalid sequence`.** `cap-sdio-irq` is
    set but no wake-up interrupt for SDIO DAT1 is described, so `omap_hsmmc` misses the card's
    interrupts while runtime suspended, and responses arrive late. Removing `cap-sdio-irq`
-   (polling mode) fixed scanning. Fix:
-   [`patches/linux/0002-…`](../patches/linux/0002-ARM-dts-ti-omap-overo-poll-the-WiFi-SDIO-card-instead-of-using-SDIO-IRQs.patch).
-   A proper DAT1 wake-up interrupt would allow interrupt mode again: future work.
+   (polling mode) fixed scanning, and that was patch `0002` at first. It was later **replaced**:
+   see "WiFi: polling vs interrupt mode" below.
 
 With both, the board joined the home WiFi by DHCP and reached the internet. Setup used
 `wpa_supplicant@wlan0` with `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` and a systemd-networkd
@@ -227,6 +226,36 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
 - The kernel builds with `LOCALVERSION=` so the release stays `6.18.67-overo`; otherwise our
   patches, applied as uncommitted changes, make it `6.18.67-overo-dirty`.
 
+### 2026-12-14: WiFi interrupt mode
+
+#### WiFi: polling vs interrupt mode
+
+Polling showed up as `ksdioirqd/mmc1` in `top`, so we compared it with interrupt mode
+(`cap-sdio-irq` kept) with the mmc2 controller held out of runtime suspend, so it never misses
+the card's interrupts. The controller was kept awake with a udev rule setting
+`power/control` to `on` for `480b4000.mmc` before libertas loads.
+
+| | Polling (no `cap-sdio-irq`) | Interrupt mode + controller kept awake |
+|---|---|---|
+| `ksdioirqd` CPU, WiFi idle | 1.5% | 1.9–2.0% |
+| `ksdioirqd` CPU, ping every 0.2 s | 2.1% | 2.8% |
+| iperf3 Mac → board | **0.62 Mbit/s** | **7.3 Mbit/s** |
+| iperf3 board → Mac | **0.73 Mbit/s** | **9.3 Mbit/s** |
+
+Polling is about ten times slower: one 128 KB chunk per second, then nothing, because every
+acknowledgement waits up to 10 ms for the next poll. Interrupt mode costs a little more CPU and
+keeps the controller's clocks on, and is clearly the better trade. Even "idle", the radio
+raises about 160 controller interrupts per second (beacons, other devices' broadcasts).
+
+So patch `0002` was dropped, and `cap-sdio-irq` stays as in mainline. The udev rule is in
+[`configs/rootfs-overlay/etc/udev/rules.d/50-overo-wifi-mmc.rules`](../configs/rootfs-overlay/etc/udev/rules.d/50-overo-wifi-mmc.rules).
+A described SDIO DAT1 wake-up interrupt would let the controller suspend again; that remains
+future work and is the fix worth sending upstream.
+
+Also: the SSH client's `LANG` (here `en_GB.UTF-8`, from the Pi) made perl warn on the board,
+which only had the C locale. The card build now installs `locales` and generates
+`LOCALE=en_US.UTF-8` (`configs/card.conf`).
+
 ---
 
 ## Debugging notes worth keeping
@@ -251,12 +280,13 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
 - [x] Keyboard/mouse: work through a USB 2.0 hub on the HOST port (tested on the console).
 - [ ] OTG port: test the mini-USB OTG port (MUSB) with an OTG adapter.
 - [x] Measure the display's memory-bandwidth cost: copies 16–23% slower at 1080p60 than 720p60.
-- [ ] WiFi polling costs CPU: `ksdioirqd/mmc1` ~7% in `top` (seen with SSH connected).
-      Try interrupt mode with the mmc2 controller kept out of runtime suspend.
+- [x] WiFi polling vs interrupt mode: interrupt mode + udev rule, ~10× the throughput.
 - [ ] Wireless regulatory database: the kernel rejects Debian's signed `regulatory.db`.
 - [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
 - [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
-- [ ] SDIO DAT1 wake-up interrupt for interrupt-mode WiFi.
-- [ ] Send the two WiFi device-tree fixes upstream.
+- [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
+      (would replace the udev rule).
+- [ ] Send the WiFi nReset polarity fix (patch 0001) upstream; the DAT1 wake-up interrupt too,
+      once done.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
