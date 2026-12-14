@@ -18,6 +18,7 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Audio (TWL4030) | ✓ | driver loads, not tested yet |
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
 | USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
+| USB OTG port (MUSB + TWL4030) | ✓ host-only (2.6.34) | ✓ host-only, like 2010 (`USB_OTG_MODE=host`); OTG role switching broken |
 
 The NAND still holds the original 2010–2011 software, untouched. The board's boot ROM tries
 the SD card before NAND, so the new stack boots entirely from the card.
@@ -226,7 +227,7 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
 - The kernel builds with `LOCALVERSION=` so the release stays `6.18.67-overo`; otherwise our
   patches, applied as uncommitted changes, make it `6.18.67-overo-dirty`.
 
-### 2026-12-14: WiFi interrupt mode
+### 2026-12-14: WiFi interrupt mode, USB OTG port
 
 #### WiFi: polling vs interrupt mode
 
@@ -258,6 +259,30 @@ which only had the C locale. The card build now installs `locales` and generates
 
 ---
 
+#### USB OTG port
+
+With a mini-USB OTG adapter and the Logitech receiver, nothing appeared on 6.18 in OTG mode
+(`mode = <3>` in the Overo device tree). With `phy_twl4030_usb`, `omap2430` and `musb_hdrc`
+debug on:
+
+- The cable is a real OTG cable: the TWL4030 saw the ID pin grounded
+  (`twl4030_usb_irq: cable connected 1`) and MUSB logged `ID GND`.
+- From `b_idle`, where MUSB sits after every unplug, the omap2430 glue's ID-ground path only
+  records `A_IDLE`. It never calls `musb_set_host()`, and only with a gadget driver bound does it
+  try `otg_set_vbus()`, which the TWL4030 PHY doesn't implement. On this board VBUS follows the
+  MUSB session over ULPI, so no session means no VBUS. Current mainline has the same code.
+- A patch starting the host session there got MUSB to `a_wait_vrise` with VBUS valid
+  (`devctl 0x19`), but the device's connect interrupt never came, even with runtime PM kept off
+  for MUSB and the PHY. So it was only half a fix, and we dropped it.
+- The **2010 kernel (2.6.34) enumerated the receiver on the same port and cable**, so the
+  hardware is fine. Its MUSB was built **host-only** (`musb_hdrc: version 6.0, musb-dma, host`).
+- **Host-only on 6.18 works**: setting the port's `mode` to 1 at boot
+  (`fdt set /ocp@68000000/target-module@480ab000/usb@0 mode <1>`) made the receiver appear on
+  bus 2 at once. The cost is that the port can no longer be a USB device (peripheral).
+
+The card build makes this a setting: `USB_OTG_MODE=host` in `configs/card.conf` (or `otg`,
+`peripheral`) writes the fix-up into `uEnv.txt`, which U-Boot applies before booting.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -278,7 +303,10 @@ which only had the C locale. The card build now installs `locales` and generates
 - [x] Card build: `OPTARGS` in `configs/card.conf` (default `video=DVI-D-1:1280x720@60`),
       written to `uEnv.txt` as `optargs`.
 - [x] Keyboard/mouse: work through a USB 2.0 hub on the HOST port (tested on the console).
-- [ ] OTG port: test the mini-USB OTG port (MUSB) with an OTG adapter.
+- [x] OTG port: works host-only (`USB_OTG_MODE=host`), as in 2010.
+- [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
+      host session from `b_idle`, and with that patched the device's connect is still not seen.
+      Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
 - [x] Measure the display's memory-bandwidth cost: copies 16–23% slower at 1080p60 than 720p60.
 - [x] WiFi polling vs interrupt mode: interrupt mode + udev rule, ~10× the throughput.
 - [ ] Wireless regulatory database: the kernel rejects Debian's signed `regulatory.db`.

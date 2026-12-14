@@ -102,13 +102,26 @@ cp "$L/config" "$R/boot/config-$RELEASE"
 # MLO + u-boot.img are for later, when the boot ROM loads them from the card (after the
 # X-Loader in NAND is erased). Today the NAND X-Loader loads u-boot.bin (linked at
 # 0x80008000), which reads uEnv.txt and boots the kernel from this partition.
-cat > "$S/uEnv.txt" <<EOF
-console=ttyS2,115200n8
-ethaddr=$ETHADDR
-fdtfile=omap3-overo-tobi.dtb
-optargs=${OPTARGS:-}
-uenvcmd=setenv bootargs console=\${console} root=/dev/mmcblk0p2 rw rootfstype=ext4 rootwait \${optargs}; fatload mmc 0:1 \${loadaddr} zImage; fatload mmc 0:1 \${fdtaddr} \${fdtfile}; bootz \${loadaddr} - \${fdtaddr}
-EOF
+# Device-tree fix-ups that U-Boot applies after loading the .dtb (run fdtfixup, before bootz).
+case "${USB_OTG_MODE:-otg}" in
+  host) OTG_MODE_NUM=1 ;;
+  peripheral) OTG_MODE_NUM=2 ;;
+  otg) OTG_MODE_NUM= ;;
+  *) echo "USB_OTG_MODE must be host, peripheral or otg (got '$USB_OTG_MODE')" >&2; exit 1 ;;
+esac
+FDTFIXUP=""
+[ -n "$OTG_MODE_NUM" ] && FDTFIXUP="fdt set /ocp@68000000/target-module@480ab000/usb@0 mode <$OTG_MODE_NUM>"
+RUNFIXUP=""
+[ -n "$FDTFIXUP" ] && RUNFIXUP='fdt addr ${fdtaddr}; fdt resize 512; run fdtfixup; '
+
+{
+  echo "console=ttyS2,115200n8"
+  echo "ethaddr=$ETHADDR"
+  echo "fdtfile=omap3-overo-tobi.dtb"
+  echo "optargs=${OPTARGS:-}"
+  if [ -n "$FDTFIXUP" ]; then echo "fdtfixup=$FDTFIXUP"; fi
+  echo 'uenvcmd=setenv bootargs console=${console} root=/dev/mmcblk0p2 rw rootfstype=ext4 rootwait ${optargs}; fatload mmc 0:1 ${loadaddr} zImage; fatload mmc 0:1 ${fdtaddr} ${fdtfile}; '"$RUNFIXUP"'bootz ${loadaddr} - ${fdtaddr}'
+} > "$S/uEnv.txt"
 
 BOOT_START=2048                                   # sectors: 1 MiB
 BOOT_SECTORS=$((BOOT_SIZE_MIB * 2048))
