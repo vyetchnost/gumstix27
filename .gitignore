@@ -1,5 +1,8 @@
 # Prerequisites
 *.d
+# ...but *.d above also matches directories like udev's rules.d and systemd's *.service.d:
+# keep those under configs/.
+!configs/**/*.d/
 
 # Object files
 *.o

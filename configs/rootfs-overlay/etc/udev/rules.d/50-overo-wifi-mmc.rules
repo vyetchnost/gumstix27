@@ -1,0 +1,9 @@
+# Keep the WiFi module's MMC controller (mmc2, 480b4000.mmc) out of runtime suspend.
+#
+# The Overo device tree enables SDIO interrupts (cap-sdio-irq) but describes no wake-up
+# interrupt for SDIO DAT1. While omap_hsmmc is runtime suspended its clocks are off and the
+# card's interrupts are lost, so libertas commands time out ("command 0x0006 timed out").
+# Polling instead (no cap-sdio-irq) works but is about ten times slower: measured with
+# iperf3, 0.6-0.7 Mbit/s polling vs 7.3-9.3 Mbit/s in interrupt mode with this rule.
+# The cost is the controller's clocks staying on. See docs/journey.md.
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="480b4000.mmc", ATTR{power/control}="on"
