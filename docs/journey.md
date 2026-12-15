@@ -12,13 +12,17 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + a WiFi device-tree fix |
 | Userspace | Ångström 2010.7 / 2011.03 | Debian 13 trixie armhf |
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
-| Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP |
+| Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP, on a Pi-only link |
 | WiFi (Marvell 88W8686, libertas) | ✓ | ✓ nReset fix + SDIO interrupts with the controller kept awake; 7–9 Mbit/s |
 | Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ `btattach` on ttyS1 at boot |
 | Audio (TWL4030) | ✓ | driver loads, not tested yet |
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
 | USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
 | USB OTG port (MUSB + TWL4030) | ✓ host-only (2.6.34) | ✓ host-only, like 2010 (`USB_OTG_MODE=host`); OTG role switching broken |
+
+**Network**: the Tobi's Ethernet is a point-to-point link to the Raspberry Pi 4 only
+(board `192.168.2.3`, Pi `192.168.2.2`; `ETH_ADDRESS` in `configs/card.conf`). Everything else,
+the Mac included, reaches the board over WiFi at `192.168.0.33` (DHCP from the home router).
 
 The NAND still holds the original 2010–2011 software, untouched. The board's boot ROM tries
 the SD card before NAND, so the new stack boots entirely from the card.
