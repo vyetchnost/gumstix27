@@ -4,7 +4,7 @@ A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bl
 on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
 U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
-## Where it stands (2026-12-14)
+## Where it stands (2026-12-15)
 
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
 |---|---|---|
@@ -14,7 +14,7 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
 | Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP, on a Pi-only link |
 | WiFi (Marvell 88W8686, libertas) | ✓ | ✓ nReset fix + SDIO interrupts with the controller kept awake; 7–9 Mbit/s |
-| Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ `btattach` on ttyS1 at boot |
+| Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ attached on ttyS1 at 921,600 baud at boot; A2DP audio to a paired headset (Bose QC35) |
 | Audio (TWL4030) | ✓ | ✓ out (headset driver) and in (AUX), loopback tested; mixer state on the card |
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
 | USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
@@ -58,6 +58,57 @@ diskutil unmountDisk /dev/diskN
 sudo dd if=out/overo-trixie.img of=/dev/rdiskN bs=4m status=progress
 diskutil eject /dev/diskN
 ```
+
+## Setting up a new card
+
+What the card build already does: root logs in automatically on the serial console (ttyS2,
+115200), SSH accepts the Mac's key (`~/.ssh/id_ed25519.pub` at build time) for root, Ethernet
+is `192.168.2.3/24` (the Pi-only link), and the audio mixer settings, the Bluetooth attach
+service and the en_US.UTF-8 locale are in place. What is left to do by hand, once per card:
+
+**SSH from the Mac.** If ssh complains that the host key changed (a new card, or a rebuilt
+Debian base), drop the old entry first: `ssh-keygen -R 192.168.0.33` (or `192.168.2.3` on
+the Pi).
+
+**Clock.** The card has no NTP client; the TWL4030 real-time clock (battery-backed on the
+Tobi) keeps time. If it's wrong, set it once: `timedatectl set-time 'YYYY-MM-DD HH:MM:SS'`
+(UTC), which sets the RTC too. Check with `hwclock -r`.
+
+**WiFi.** The passphrase stays on the card, never in this repo:
+
+```sh
+wpa_passphrase 'YOUR-SSID' > /etc/wpa_supplicant/wpa_supplicant-wlan0.conf   # type the passphrase, then Enter
+sed -i '/#psk=/d' /etc/wpa_supplicant/wpa_supplicant-wlan0.conf               # drop the plain-text copy
+chmod 600 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+printf '[Match]\nName=wlan0\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/30-wlan0.network
+systemctl enable --now wpa_supplicant@wlan0
+systemctl restart systemd-networkd
+networkctl status wlan0        # address from the home router's DHCP (192.168.0.33 here)
+```
+
+**Bluetooth headphones.** Pairing lives in `/var/lib/bluetooth/` on the card, so a new card
+pairs once. Put the headset in pairing mode, then in an *interactive* `bluetoothctl` (a
+one-shot `bluetoothctl pair …` has no agent and fails with `AuthenticationFailed`):
+
+```
+agent on
+default-agent
+scan on                  # wait for the headset to show up, e.g. 04:52:C7:C3:86:F6
+scan off
+pair 04:52:C7:C3:86:F6
+trust 04:52:C7:C3:86:F6  # lets it reconnect by itself when switched on
+connect 04:52:C7:C3:86:F6
+quit
+```
+
+Test: `aplay -D bluealsa:DEV=04:52:C7:C3:86:F6,PROFILE=a2dp /usr/share/sounds/alsa/Front_Center.wav`.
+If `pair` or `connect` keeps failing (`br-connection-unknown`, "Operation already in
+progress"), `remove` the device in `bluetoothctl`, reset the headset's pairing list, and pair
+again. To carry a pairing to a new card instead, copy `/var/lib/bluetooth/00:19:88:0B:1A:56/`
+(this board's adapter) from the old card and `systemctl restart bluetooth`.
+
+**Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
+Adjust with `alsamixer` and keep changes with `alsactl store`.
 
 ---
 
@@ -198,7 +249,8 @@ With both, the board joined the home WiFi by DHCP and reached the internet. Setu
 
 `btattach -B /dev/ttyS1 -S 115200` (H4) brought the CSR chip up with its original address,
 `00:19:88:0B:1A:56`; its reset line is fine. A scan found the headphones and a TV.
-`overo-bluetooth.service` (in `configs/rootfs-overlay/`) runs it at boot.
+`overo-bluetooth.service` (in `configs/rootfs-overlay/`) runs it at boot. (Replaced on
+December 15 by `hciattach` at 921,600 baud; see *Bluetooth headphones*.)
 
 #### Display and USB
 
@@ -287,7 +339,7 @@ debug on:
 The card build makes this a setting: `USB_OTG_MODE=host` in `configs/card.conf` (or `otg`,
 `peripheral`) writes the fix-up into `uEnv.txt`, which U-Boot applies before booting.
 
-### 2026-12-15: SD card writes, journal cap, audio
+### 2026-12-15: SD card writes, journal cap, audio, Bluetooth headphones
 
 The persistent journal (`/var/log/journal`) had grown to 121.7 MB, mostly from the December 10
 `mmc_core` debug flood. A drop-in caps it at 64 MB so a future log storm can't fill the card:
@@ -338,6 +390,48 @@ The settings were saved with `alsactl store`; that state file is in the card ove
 [`configs/rootfs-overlay/var/lib/alsa/asound.state`](../configs/rootfs-overlay/var/lib/alsa/asound.state),
 so Debian's `alsa-restore` service applies it on every new card's first boot.
 
+#### Bluetooth headphones (A2DP)
+
+`bluez-alsa-utils` provides an ALSA device that plays to a Bluetooth headset. Pairing a Bose
+QC35 (`04:52:C7:C3:86:F6`) worked, but playback stuttered with the chip at 115,200 baud, the
+speed `btattach` used and the 2010 image used too (115200, no flow control, in its
+`/etc/default/bluetooth`). SBC audio at A2DP's bitrate leaves no headroom on that link.
+
+`hciattach -s 115200 /dev/ttyS1 csr 921600 flow` starts at 115,200, has the CSR chip switch
+itself to 921,600, and turns on RTS/CTS flow control (the device tree already muxes uart2's
+RTS/CTS pins). At that speed playback is clean:
+
+```sh
+aplay -D bluealsa:DEV=04:52:C7:C3:86:F6,PROFILE=a2dp /usr/share/sounds/alsa/Front_Center.wav
+```
+
+Pairing steps are in *Setting up a new card* near the top. Pairing hiccups along the way:
+- `pair` from a one-shot `bluetoothctl` command fails with `AuthenticationFailed`: there is no
+  pairing agent. In an interactive `bluetoothctl`: `agent on`, `default-agent`, `pair …`,
+  `trust …`, `connect …`.
+- After the failed attempts, `connect` kept failing (`br-connection-unknown`, avdtp
+  "Operation already in progress"). Removing the device on the board (`remove …`), resetting
+  the headset and pairing again fixed it.
+
+The pairing keys live in `/var/lib/bluetooth/` on the card; with the device trusted, the
+headset reconnects by itself when it's switched on.
+
+Making it survive reboots took two more pieces in `overo-bluetooth.service`:
+- **Reset the chip first.** It keeps 921,600 across a soft reboot, so the next attach at
+  115,200 fails. `gpio_164` is the chip's nReset (GPIO bank 6, `49058000.gpio`, line 4; the
+  `gpiochipN` number is looked up from sysfs). A 20 ms low pulse,
+  `gpioset -t 20ms,0 -c gpiochip5 4=0`, brings it back to 115,200. (`gpiod` is in the card's
+  packages for this.)
+- **Check that hci0 came up, and retry if not.** The first attach after boot gets through the
+  speed change but the kernel's first command times out (`hci0: Opcode 0x1003 failed: -110`,
+  then `hardware error 0xfe`), and hci0 stays at address `00:00:00:00:00:00`. Loading
+  `hci_uart` before the attach didn't change that. The unit's `ExecStartPost` waits up to 15 s
+  for hci0's real address; otherwise the unit fails and systemd restarts it 2 s later, reset
+  and all. The second attempt works: two "CSR build ID" lines per boot, both services
+  active, and the headset reconnected and played after a soft reboot and after a power cycle,
+  about a minute after boot finished. `bluetooth.service` starts
+  only once that check passes.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -348,7 +442,10 @@ so Debian's `alsa-restore` service applies it on every new card's first boot.
 - **Dynamic debug** is on in our kernel: e.g. `omap_hwmod.dyndbg=+p` on the command line, or
   `echo 'module mmc_core +p' > /sys/kernel/debug/dynamic_debug/control` at runtime. The latter
   logs every SD command, root filesystem included, and floods the log, so turn it off again.
-- **`btattach` stays in the foreground** by design; it holds the line discipline.
+- **`hciattach -n` stays in the foreground** (as `btattach` does by design); it holds the line
+  discipline. Without `-n` it forks, and systemd needs `Type=forking`.
+- **hciattach's "Device setup complete"** is printed through buffered stdout, so under systemd
+  it may not reach the journal. Check `hciconfig hci0` for a non-zero address instead.
 - `head -2 /sys/kernel/debug/mmc1/regs` shows whether the WiFi controller polls or uses interrupts.
 
 ## Open items
@@ -364,6 +461,13 @@ so Debian's `alsa-restore` service applies it on every new card's first boot.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
 - [x] Measure the display's memory-bandwidth cost: copies 16–23% slower at 1080p60 than 720p60.
 - [x] WiFi polling vs interrupt mode: interrupt mode + udev rule, ~10× the throughput.
+- [x] Bluetooth headphones: A2DP at 921,600 baud with flow control, reset + attach at boot.
+- [ ] Bluetooth: find why the first attach after boot times out (the retry covers it).
+      Bluetooth is ready and the headset reconnected about a minute after boot finished
+      (checked after a soft reboot and a power cycle). Part of that is the retry: the check
+      waits the full 15 s before giving up on the first attempt (a good attach shows its
+      address within about 2 s), then `RestartSec=2`. A 5 s check would save about 10 s;
+      fixing the first attach would save the rest of the retry.
 - [ ] Wireless regulatory database: the kernel rejects Debian's signed `regulatory.db`.
 - [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
 - [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
