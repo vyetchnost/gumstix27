@@ -15,7 +15,7 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP, on a Pi-only link |
 | WiFi (Marvell 88W8686, libertas) | ✓ | ✓ nReset fix + SDIO interrupts with the controller kept awake; 7–9 Mbit/s |
 | Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ `btattach` on ttyS1 at boot |
-| Audio (TWL4030) | ✓ | driver loads, not tested yet |
+| Audio (TWL4030) | ✓ | ✓ out (headset driver) and in (AUX), loopback tested; mixer state on the card |
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
 | USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
 | USB OTG port (MUSB + TWL4030) | ✓ host-only (2.6.34) | ✓ host-only, like 2010 (`USB_OTG_MODE=host`); OTG role switching broken |
@@ -286,6 +286,57 @@ debug on:
 
 The card build makes this a setting: `USB_OTG_MODE=host` in `configs/card.conf` (or `otg`,
 `peripheral`) writes the fix-up into `uEnv.txt`, which U-Boot applies before booting.
+
+### 2026-12-15: SD card writes, journal cap, audio
+
+The persistent journal (`/var/log/journal`) had grown to 121.7 MB, mostly from the December 10
+`mmc_core` debug flood. A drop-in caps it at 64 MB so a future log storm can't fill the card:
+[`configs/rootfs-overlay/etc/systemd/journald.conf.d/50-overo-size.conf`](../configs/rootfs-overlay/etc/systemd/journald.conf.d/50-overo-size.conf)
+(`SystemMaxUse=64M`). Applied to the running board with `systemctl restart systemd-journald`
+and `journalctl --vacuum-size=64M`: 63.6 MB afterwards.
+
+Writes to the SD card, from the sectors-written field of `/proc/diskstats` (`$10` for
+`mmcblk0`, × 512 bytes):
+
+| Window | Sectors written | Bytes | Rate |
+|---|---|---|---|
+| 13:09–14:22 UTC (73 min), mostly idle | 3,561 | ≈ 1.8 MB | ≈ 1.5 MB/h (≈ 36 MB/day, ≈ 13 GB/year) |
+
+The window included the journald restart, the vacuum and an `scp`, so an idle hour is
+probably lower. That is small for a 16 GB card, so the persistent journal stays during
+bring-up (it keeps logs across hangs: `journalctl -b -1`). Avoid leaving high-volume debug
+flags on; those are the real risk.
+
+#### Audio
+
+The TWL4030 codec works on 6.18; it only needs the right mixer routing. The stock 2010 image's
+saved state (`/etc/asound.state` in `backups/…/nand-rootfs.tar.gz`) showed which:
+
+- **Output** (Tobi audio-out jack): DAC2 → `HeadsetL/R Mixer AudioL2/R2` → `Headset`.
+- **Input** (Tobi audio-in jack): AUX → `Analog Left/Right AUXL/AUXR Capture` →
+  `TX1 Capture Route = Analog`.
+
+The same controls set on 6.18 (control names unchanged):
+
+```sh
+amixer cset name='DAC2 Analog Playback Switch' on,on
+amixer cset name='DAC2 Analog Playback Volume' 15,15
+amixer cset name='DAC2 Digital Coarse Playback Volume' 2,2
+amixer cset name='DAC2 Digital Fine Playback Volume' 50,50
+amixer cset name='HeadsetL Mixer AudioL2' on
+amixer cset name='HeadsetR Mixer AudioR2' on
+amixer cset name='Headset Playback Volume' 3,3
+amixer cset name='Analog Left AUXL Capture Switch' on
+amixer cset name='Analog Right AUXR Capture Switch' on
+amixer cset name='TX1 Capture Route' Analog
+amixer cset name='TX1 Digital Capture Volume' 12,12
+```
+
+Tested: `speaker-test` (voice and sine) on the output, `arecord`/`aplay` from the input, and
+a loopback (audio-out cabled to audio-in, 1 kHz tone recorded and checked with `sox … stat`).
+The settings were saved with `alsactl store`; that state file is in the card overlay as
+[`configs/rootfs-overlay/var/lib/alsa/asound.state`](../configs/rootfs-overlay/var/lib/alsa/asound.state),
+so Debian's `alsa-restore` service applies it on every new card's first boot.
 
 ## Debugging notes worth keeping
 
