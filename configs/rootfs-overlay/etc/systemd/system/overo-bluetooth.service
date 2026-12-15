@@ -1,12 +1,19 @@
 [Unit]
-Description=Attach the Overo's CSR Bluetooth chip on ttyS1
+Description=Attach the Overo's CSR Bluetooth chip on ttyS1 at 921600 baud
 Requires=dev-ttyS1.device
 After=dev-ttyS1.device
 Before=bluetooth.service
 
 [Service]
-# H4 at 115200 baud: the chip's address and version read back correctly this way.
-ExecStart=/usr/bin/btattach -B /dev/ttyS1 -S 115200
+# Reset the chip first (gpio_164, Bluetooth nReset: line 4 of the GPIO bank at 49058000,
+# GPIOs 160-191), so it always starts at its default 115200 baud. Without the reset, a soft
+# reboot leaves it at 921600 from the previous boot and the attach below fails.
+ExecStartPre=/bin/sh -c 'gpioset -t 20ms,0 -c "$(basename /sys/devices/platform/68000000.ocp/49058000.gpio/gpiochip*)" 4=0'
+ExecStartPre=/bin/sleep 0.1
+# Then switch it to 921600 baud with RTS/CTS flow control (the CSR "csr" init sends the speed
+# change). At the 2010 image's 115200 baud, A2DP audio stutters; at 921600 it plays cleanly.
+# -n keeps hciattach in the foreground for systemd.
+ExecStart=/usr/bin/hciattach -n -s 115200 /dev/ttyS1 csr 921600 flow
 Restart=on-failure
 
 [Install]
