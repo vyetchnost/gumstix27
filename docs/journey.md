@@ -478,6 +478,12 @@ module in our kernel, loaded by `libertas`, so module options work). On the boar
 reboot: only `cfg80211: Loading compiled-in X.509 certificates for regulatory database` in
 `dmesg`, no error, and `iw reg get` shows `country US: DFS-FCC` with the US frequency table.
 
+Later the same day, the card build gained WiFi (`WIFI_CONF`, see *Setting up a new card*) and
+a longer package list (rsync, lsof, curl, dialog, mc, links, vim, mbw, iperf3, sox). A fresh
+card from it joined WiFi on first boot, took SSH with the key over WiFi, and showed
+`country US` in `iw reg get`. Autologin is on the serial console only (`ttyS2`); the HDMI
+console (`tty1`) asks for a login, which needs a root password (`passwd`).
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -506,11 +512,11 @@ reboot: only `cfg80211: Loading compiled-in X.509 certificates for regulatory da
 - [x] WiFi polling vs interrupt mode: interrupt mode + udev rule, ~10× the throughput.
 - [x] Bluetooth headphones: A2DP at 921,600 baud with flow control, reset + attach at boot.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
+- [x] WiFi in the card build (`WIFI_CONF`, kept outside the repo). Verified on a fresh card on
+      2026-12-16: joined WiFi on first boot, SSH with the key, `iw reg get` shows `country US`.
 
 ## Open items
 
-- [ ] Verify on the next card build: WiFi from `WIFI_CONF` and the regulatory database switch
-      (both in the build, both checked only by hand on the current card so far).
 - [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
