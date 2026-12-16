@@ -86,6 +86,11 @@ done
 # Enable our services (what "systemctl enable" would link).
 mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/overo-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/"
+# Mask bluealsa-aplay (what "systemctl mask" does). It plays audio a phone streams *to* the
+# board, which we don't use, and its sandbox (PrivateUsers=) needs user namespaces, which our
+# kernel doesn't have, so it fails at every boot. Sending audio to headphones uses the
+# bluealsa service, not this one.
+ln -sf /dev/null "$R/etc/systemd/system/bluealsa-aplay.service"
 
 if [ -n "${SSH_PUBKEY:-}" ]; then
   install -d -m 700 "$R/root/.ssh"

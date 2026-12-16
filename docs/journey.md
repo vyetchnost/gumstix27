@@ -484,6 +484,14 @@ card from it joined WiFi on first boot, took SSH with the key over WiFi, and sho
 `country US` in `iw reg get`. Autologin is on the serial console only (`ttyS2`); the HDMI
 console (`tty1`) asks for a login, which needs a root password (`passwd`).
 
+`bluealsa-aplay.service` (from `bluez-alsa-utils`) failed at every boot, on both cards:
+`Failed to set up user namespacing: Invalid argument`, `status=217/USER`. The unit sandboxes
+itself with `PrivateUsers=`, which needs user namespaces (`CONFIG_USER_NS`), and
+`omap2plus_defconfig` doesn't enable them. `bluealsa-aplay` is the receiving side (a phone
+streaming *to* the board); playing to headphones goes through `bluealsa.service`, which works.
+The card build masks it (`/etc/systemd/system/bluealsa-aplay.service` → `/dev/null`); on an
+existing card: `systemctl mask bluealsa-aplay && systemctl reset-failed bluealsa-aplay`.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -517,6 +525,9 @@ console (`tty1`) asks for a login, which needs a root password (`passwd`).
 
 ## Open items
 
+- [ ] Possible: enable `CONFIG_USER_NS=y` in `configs/linux-overo.config` and unmask
+      `bluealsa-aplay`, so a phone can play through the board over Bluetooth (A2DP sink).
+      It would also let other systemd units use `PrivateUsers=` sandboxing.
 - [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
