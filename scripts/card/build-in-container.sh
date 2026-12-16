@@ -102,6 +102,17 @@ if [ -n "${WIFI_COUNTRY:-}" ]; then
   echo "options cfg80211 ieee80211_regdom=$WIFI_COUNTRY" > "$R/etc/modprobe.d/cfg80211.conf"
 fi
 
+# WiFi: wlan0 by DHCP; the network itself only if build-card.sh passed in a wpa_supplicant
+# config (it lives outside the repo).
+printf '[Match]\nName=wlan0\n\n[Network]\nDHCP=yes\n' > "$R/etc/systemd/network/30-wlan0.network"
+if [ -f /wifi.conf ]; then
+  install -D -o root -g root -m 0600 /wifi.conf "$R/etc/wpa_supplicant/wpa_supplicant-wlan0.conf"
+  # What "systemctl enable wpa_supplicant@wlan0" would link.
+  ln -sf /usr/lib/systemd/system/wpa_supplicant@.service \
+    "$R/etc/systemd/system/multi-user.target.wants/wpa_supplicant@wlan0.service"
+  echo "   WiFi: wpa_supplicant@wlan0 enabled"
+fi
+
 # Kernel modules: the tarball holds lib/modules/<release>; Debian's /lib is a link to usr/lib.
 tar -xzf "$L/modules.tar.gz" -C "$R/usr"
 depmod -b "$R" "$RELEASE"

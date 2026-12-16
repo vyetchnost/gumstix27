@@ -64,8 +64,8 @@ diskutil eject /dev/diskN
 What the card build already does: root logs in automatically on the serial console (ttyS2,
 115200), SSH accepts the Mac's key (`~/.ssh/id_ed25519.pub` at build time) for root, Ethernet
 is `192.168.2.3/24` (the Pi-only link), and the audio mixer settings, the Bluetooth attach
-service, the en_US.UTF-8 locale and the WiFi regulatory country (`WIFI_COUNTRY`) are in
-place. What is left to do by hand, once per card:
+service, the en_US.UTF-8 locale, the WiFi regulatory country (`WIFI_COUNTRY`) and, if its
+config file exists, WiFi (`WIFI_CONF`) are in place. What is left to do by hand, once per card:
 
 **SSH from the Mac.** If ssh complains that the host key changed (a new card, or a rebuilt
 Debian base), drop the old entry first: `ssh-keygen -R 192.168.0.33` (or `192.168.2.3` on
@@ -75,17 +75,39 @@ the Pi).
 Tobi) keeps time. If it's wrong, set it once: `timedatectl set-time 'YYYY-MM-DD HH:MM:SS'`
 (UTC), which sets the RTC too. Check with `hwclock -r`.
 
-**WiFi.** The passphrase stays on the card, never in this repo:
+**WiFi.** The card build installs the WiFi config from `WIFI_CONF` in `configs/card.conf`
+(default `~/.config/gumstix27/wpa_supplicant-wlan0.conf` on the Mac), outside this repo
+because it holds the network key. With that file in place, a new card joins WiFi by DHCP on
+first boot; without it, the build says so and the card has no WiFi. Make the file once:
+
+- **From a board that's already on WiFi** (simplest):
+
+  ```sh
+  mkdir -p ~/.config/gumstix27
+  scp root@192.168.0.33:/etc/wpa_supplicant/wpa_supplicant-wlan0.conf ~/.config/gumstix27/
+  chmod 600 ~/.config/gumstix27/wpa_supplicant-wlan0.conf
+  ```
+
+- **From scratch**, on any Linux machine with `wpa_supplicant` (the board on Ethernet, or
+  the Pi): `wpa_passphrase 'YOUR-SSID'` reads the passphrase as you type it and prints a
+  `network={…}` block with the derived key (`psk=` followed by 64 hex digits). Keep that block
+  but delete its `#psk="…"` line, which is the passphrase in plain text. Save it as the file
+  above on the Mac, mode 600.
+
+The hex key is as good as the passphrase for joining that network, so treat the file, and
+the card images built from it (`out/`, git-ignored), as secrets.
+
+To set up WiFi by hand on a card built without it:
 
 ```sh
 wpa_passphrase 'YOUR-SSID' > /etc/wpa_supplicant/wpa_supplicant-wlan0.conf   # type the passphrase, then Enter
 sed -i '/#psk=/d' /etc/wpa_supplicant/wpa_supplicant-wlan0.conf               # drop the plain-text copy
 chmod 600 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
-printf '[Match]\nName=wlan0\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/30-wlan0.network
 systemctl enable --now wpa_supplicant@wlan0
-systemctl restart systemd-networkd
 networkctl status wlan0        # address from the home router's DHCP (192.168.0.33 here)
 ```
+
+(Every card has `/etc/systemd/network/30-wlan0.network` with `DHCP=yes`.)
 
 **Bluetooth headphones.** Pairing lives in `/var/lib/bluetooth/` on the card, so a new card
 pairs once. Put the headset in pairing mode, then in an *interactive* `bluetoothctl` (a
@@ -487,6 +509,8 @@ reboot: only `cfg80211: Loading compiled-in X.509 certificates for regulatory da
 
 ## Open items
 
+- [ ] Verify on the next card build: WiFi from `WIFI_CONF` and the regulatory database switch
+      (both in the build, both checked only by hand on the current card so far).
 - [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
@@ -496,7 +520,6 @@ reboot: only `cfg80211: Loading compiled-in X.509 certificates for regulatory da
       waits the full 15 s before giving up on the first attempt (a good attach shows its
       address within about 2 s), then `RestartSec=2`. A 5 s check would save about 10 s;
       fixing the first attach would save the rest of the retry.
-- [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
 - [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
 - [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
       (would replace the udev rule).
