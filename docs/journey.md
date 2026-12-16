@@ -472,7 +472,7 @@ reboot: only `cfg80211: Loading compiled-in X.509 certificates for regulatory da
   it may not reach the journal. Check `hciconfig hci0` for a non-zero address instead.
 - `head -2 /sys/kernel/debug/mmc1/regs` shows whether the WiFi controller polls or uses interrupts.
 
-## Open items
+## Completed
 
 - [x] Display: works with an HDMI monitor and a plain HDMI cable.
 - [x] Display resolution: 1080p60 works; set to 1280×720@60 with `video=` in `uEnv.txt`.
@@ -480,19 +480,22 @@ reboot: only `cfg80211: Loading compiled-in X.509 certificates for regulatory da
       written to `uEnv.txt` as `optargs`.
 - [x] Keyboard/mouse: work through a USB 2.0 hub on the HOST port (tested on the console).
 - [x] OTG port: works host-only (`USB_OTG_MODE=host`), as in 2010.
-- [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
-      host session from `b_idle`, and with that patched the device's connect is still not seen.
-      Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
 - [x] Measure the display's memory-bandwidth cost: copies 16–23% slower at 1080p60 than 720p60.
 - [x] WiFi polling vs interrupt mode: interrupt mode + udev rule, ~10× the throughput.
 - [x] Bluetooth headphones: A2DP at 921,600 baud with flow control, reset + attach at boot.
+- [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
+
+## Open items
+
+- [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
+      host session from `b_idle`, and with that patched the device's connect is still not seen.
+      Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
 - [ ] Bluetooth: find why the first attach after boot times out (the retry covers it).
       Bluetooth is ready and the headset reconnected about a minute after boot finished
       (checked after a soft reboot and a power cycle). Part of that is the retry: the check
       waits the full 15 s before giving up on the first attempt (a good attach shows its
       address within about 2 s), then `RestartSec=2`. A 5 s check would save about 10 s;
       fixing the first attach would save the rest of the retry.
-- [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
 - [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
 - [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
