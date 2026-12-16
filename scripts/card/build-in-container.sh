@@ -93,6 +93,15 @@ if [ -n "${SSH_PUBKEY:-}" ]; then
   chmod 600 "$R/root/.ssh/authorized_keys"
 fi
 
+# WiFi regulatory database. wireless-regdb ships two signed copies; Debian's default is
+# signed with Debian's key, which only Debian's own kernels trust. Ours, built from upstream,
+# trusts the upstream maintainer's signature, so point regulatory.db at that copy.
+chroot "$R" update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
+# The country whose rules apply until an access point says otherwise.
+if [ -n "${WIFI_COUNTRY:-}" ]; then
+  echo "options cfg80211 ieee80211_regdom=$WIFI_COUNTRY" > "$R/etc/modprobe.d/cfg80211.conf"
+fi
+
 # Kernel modules: the tarball holds lib/modules/<release>; Debian's /lib is a link to usr/lib.
 tar -xzf "$L/modules.tar.gz" -C "$R/usr"
 depmod -b "$R" "$RELEASE"

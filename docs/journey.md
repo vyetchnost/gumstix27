@@ -4,7 +4,7 @@ A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bl
 on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
 U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
-## Where it stands (2026-12-15)
+## Where it stands (2026-12-16)
 
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
 |---|---|---|
@@ -13,7 +13,7 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Userspace | Ångström 2010.7 / 2011.03 | Debian 13 trixie armhf |
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
 | Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP, on a Pi-only link |
-| WiFi (Marvell 88W8686, libertas) | ✓ | ✓ nReset fix + SDIO interrupts with the controller kept awake; 7–9 Mbit/s |
+| WiFi (Marvell 88W8686, libertas) | ✓ | ✓ nReset fix + SDIO interrupts with the controller kept awake; 7–9 Mbit/s; US regulatory rules |
 | Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ attached on ttyS1 at 921,600 baud at boot; A2DP audio to a paired headset (Bose QC35) |
 | Audio (TWL4030) | ✓ | ✓ out (headset driver) and in (AUX), loopback tested; mixer state on the card |
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
@@ -64,7 +64,8 @@ diskutil eject /dev/diskN
 What the card build already does: root logs in automatically on the serial console (ttyS2,
 115200), SSH accepts the Mac's key (`~/.ssh/id_ed25519.pub` at build time) for root, Ethernet
 is `192.168.2.3/24` (the Pi-only link), and the audio mixer settings, the Bluetooth attach
-service and the en_US.UTF-8 locale are in place. What is left to do by hand, once per card:
+service, the en_US.UTF-8 locale and the WiFi regulatory country (`WIFI_COUNTRY`) are in
+place. What is left to do by hand, once per card:
 
 **SSH from the Mac.** If ssh complains that the host key changed (a new card, or a rebuilt
 Debian base), drop the old entry first: `ssh-keygen -R 192.168.0.33` (or `192.168.2.3` on
@@ -432,6 +433,29 @@ Making it survive reboots took two more pieces in `overo-bluetooth.service`:
   about a minute after boot finished. `bluetooth.service` starts
   only once that check passes.
 
+### 2026-12-16: WiFi regulatory database
+
+The kernel had been refusing `/lib/firmware/regulatory.db` (`cfg80211: loaded regulatory.db
+is malformed or signature is missing/invalid`) and running with the worldwide default rules.
+The file is fine; the signature is the issue. Debian's `wireless-regdb` ships two signed
+copies and selects one with `update-alternatives`: `regulatory.db-debian` (the default,
+signed with a Debian key that only Debian's kernels carry) and `regulatory.db-upstream`
+(signed by the wireless-regdb maintainer). A kernel built from upstream source trusts only
+the certificates in `net/wireless/certs/`. Those include the current maintainer's (Chen-Yu
+Tsai, added in December 2023 and backported to stable), so 6.18 needs no change.
+
+The card build now runs, in the root filesystem:
+
+```sh
+update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
+```
+
+and writes `options cfg80211 ieee80211_regdom=$WIFI_COUNTRY` to
+`/etc/modprobe.d/cfg80211.conf` (`WIFI_COUNTRY=US` in `configs/card.conf`; `cfg80211` is a
+module in our kernel, loaded by `libertas`, so module options work). On the board after a
+reboot: only `cfg80211: Loading compiled-in X.509 certificates for regulatory database` in
+`dmesg`, no error, and `iw reg get` shows `country US: DFS-FCC` with the US frequency table.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -468,7 +492,7 @@ Making it survive reboots took two more pieces in `overo-bluetooth.service`:
       waits the full 15 s before giving up on the first attempt (a good attach shows its
       address within about 2 s), then `RestartSec=2`. A 5 s check would save about 10 s;
       fixing the first attach would save the rest of the retry.
-- [ ] Wireless regulatory database: the kernel rejects Debian's signed `regulatory.db`.
+- [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [ ] Optional WiFi setup in the card build, with the passphrase kept outside the repo.
 - [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
 - [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
