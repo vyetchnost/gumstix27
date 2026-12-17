@@ -9,7 +9,7 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
 |---|---|---|
 | Bootloader | X-Loader 1.5.0, U-Boot 2010.09 / 2011.09 | U-Boot SPL + U-Boot 2020.07, with an Ethernet fix |
-| Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + a WiFi device-tree fix |
+| Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + two device-tree fixes (WiFi reset, CPU voltage) |
 | Userspace | Ångström 2010.7 / 2011.03 | Debian 13 trixie armhf |
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
 | Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP, on a Pi-only link |
@@ -492,6 +492,49 @@ streaming *to* the board); playing to headphones goes through `bluealsa.service`
 The card build masks it (`/etc/systemd/system/bluealsa-aplay.service` → `/dev/null`); on an
 existing card: `systemctl mask bluealsa-aplay && systemctl reset-failed bluealsa-aplay`.
 
+#### CPU voltage: 600 MHz was running on 1.2 V
+
+The CPU runs at up to 600 MHz under our kernel (the 2010 software used 500). cpufreq
+(`ondemand`) offered 125, 250, 500, 550 and 600 MHz, the OPP table in `omap34xx.dtsi`, but
+VDD1, the MPU core supply from the TWL4030, never changed:
+
+- `/proc/device-tree/cpus/cpu@0/` had no `cpu0-supply`, so cpufreq changed the clock only.
+- `regulator_summary`: VDD1 at 1200 mV with no consumers.
+- SmartReflex loaded but off (`/sys/kernel/debug/smartreflex/*/autocomp` = 0).
+- `i2cget -f -y 0 0x4b 0xb9` (VDD1_VSEL; V = 0.6 V + VSEL × 12.5 mV): `0x30`, 1.2 V.
+
+1.2 V is the 500 MHz voltage. TI's datasheet gives 550 MHz 1.27 V and 600 MHz 1.35 V
+(±5%), so under load the CPU ran below spec, a recipe for rare, random faults. Thirteen other
+OMAP3 boards in 6.18 (BeagleBoard, Pandora, N900, …) link the CPU to the TWL4030's VDD1
+regulator (`vcc`); the Overo's device tree didn't.
+[`patches/linux/0002-…`](../patches/linux/0002-ARM-dts-ti-omap-overo-add-the-CPU-supply-for-voltage-scaling.patch)
+adds `cpu0-supply = <&vcc>;` to `cpu@0` in `omap3-overo-base.dtsi`. After it:
+
+| | VDD1_VSEL | Voltage |
+|---|---|---|
+| 600 MHz (`yes > /dev/null`) | `0x3c` | 1.35 V |
+| 550 MHz (stepping down) | `0x36` | 1.275 V |
+
+and `regulator_summary` lists `cpu0-cpu0` under VDD1. U-Boot still starts the CPU at 600 MHz
+on 1.2 V before Linux takes over (open item).
+
+How long the chip may run at 600 MHz, from TI's datasheet (SPRS507H, October 2013, §3.3
+*Recommended Operating Conditions*, "POH limitations"; POH = power-on hours):
+
+- **Commercial parts** (Tj 0–90 °C): 100K POH total with under 23K of them at OPP5–OPP6,
+  or 50K POH all at OPP5–OPP6, or 44K POH with any mix of OPP1–OPP6.
+- **Extended-temperature parts** (`OMAP3530A`, Tj −40–105 °C), which this board has (the
+  module's sticker reads `GS3503FE-R3358`: Gumstix's volume-order number for the Overo FE, a
+  Fire built with extended-temperature components; work order 28253, 12-05):
+  OPP5 and OPP6 are not supported, and total POH must stay under 50K. *But* if the junction
+  never exceeds 90 °C, the commercial limits apply instead.
+- OPP6 (720 MHz) exists only on high-speed-grade parts (part number ending in `72`).
+
+On a desk the junction is nowhere near 90 °C, so the commercial limits apply. With `ondemand`
+the CPU sits at 125 MHz when idle and reaches 600 MHz only under load, so 23K hours at OPP5
+means over 2.5 years of continuous full load. Keeping 600 MHz is within spec here. In a hot
+enclosure or outdoors, cap it at 550 MHz (OPP4).
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -520,6 +563,7 @@ existing card: `systemctl mask bluealsa-aplay && systemctl reset-failed bluealsa
 - [x] WiFi polling vs interrupt mode: interrupt mode + udev rule, ~10× the throughput.
 - [x] Bluetooth headphones: A2DP at 921,600 baud with flow control, reset + attach at boot.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
+- [x] CPU voltage: 600 MHz ran on 1.2 V; patch 0002 lets cpufreq set VDD1 (1.35 V at 600 MHz).
 - [x] WiFi in the card build (`WIFI_CONF`, kept outside the repo). Verified on a fresh card on
       2026-12-16: joined WiFi on first boot, SSH with the key, `iw reg get` shows `country US`.
 
@@ -537,10 +581,14 @@ existing card: `systemctl mask bluealsa-aplay && systemctl reset-failed bluealsa
       waits the full 15 s before giving up on the first attempt (a good attach shows its
       address within about 2 s), then `RestartSec=2`. A 5 s check would save about 10 s;
       fixing the first attach would save the rest of the retry.
-- [ ] CPU runs at the bootloader's 600 MHz (old kernels used 500); check the VDD1 voltage.
+- [ ] U-Boot runs the CPU at 600 MHz on the TWL4030's boot-time 1.2 V for the few seconds
+      before Linux takes over. Make U-Boot use 500 MHz, or raise VDD1 to 1.35 V first.
+- [ ] Possible: cap the CPU at 550 MHz if the board ever runs hot (see *CPU voltage*: on an
+      extended-temperature part, 600 MHz is only supported while the junction stays ≤ 90 °C).
+      Find out whether the kernel can read the OMAP3's temperature sensor.
 - [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
       (would replace the udev rule).
-- [ ] Send the WiFi nReset polarity fix (patch 0001) upstream; the DAT1 wake-up interrupt too,
-      once done.
+- [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream;
+      the DAT1 wake-up interrupt too, once done.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.

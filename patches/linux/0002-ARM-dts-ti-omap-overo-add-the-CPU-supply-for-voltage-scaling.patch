@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gumstix27 <gumstix27@localhost>
+Date: Wed, 16 Dec 2026 19:11:11 -0700
+Subject: [PATCH] ARM: dts: ti/omap: overo: add the CPU supply for voltage
+ scaling
+
+The Overo's device tree gives cpu@0 no cpu0-supply, so cpufreq switches the
+MPU between the OPPs of omap34xx.dtsi (125 to 600 MHz) without changing
+VDD1: it stays at the 1.2 V the TWL4030 boots with, below the 1.27 V and
+1.35 V that 550 and 600 MHz need. Link the CPU to the TWL4030's VDD1
+regulator, as the BeagleBoard, Pandora, N900 and other OMAP3 boards do, so
+the OPP voltages are applied.
+---
+ arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+index 2793821..5b91c1a 100644
+--- a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
++++ b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+@@ -8,6 +8,11 @@
+  */
+ 
+ / {
++	cpus {
++		cpu@0 {
++			cpu0-supply = <&vcc>;
++		};
++	};
+ 
+ 	memory@0 {
+ 		device_type = "memory";
