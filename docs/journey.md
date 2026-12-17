@@ -581,6 +581,32 @@ Side notes: A2DP playback was choppy while that capture ran, most likely from `b
 every packet, audio included, to the SD card; remove such captures after use. The `0x0c03 failed: -110`
 lines during the test script are the kernel's reset on close after hciattach is killed.
 
+### 2026-12-17: CPU temperature
+
+A boot log had `thermal thermal_zone1: Unable to get temperature, disabling!`. There are two
+thermal zones:
+
+- **`thermal_zone0`, `cpu-thermal`:** the OMAP3's own bandgap sensor (`ti-soc-thermal`,
+  `48002524.bandgap`), which works. The driver warns at boot that "This OMAP thermal sensor is
+  unreliable", so take absolute values as approximate. Readings at 600 MHz with
+  `yes > /dev/null`, every 10 s: 62 °C idle, then 65, 68, 68, 68, 69, 69, 69, 69, 71, 69, 71.
+  A quick rise that levels off: the sensor tracks real heating.
+- **`thermal_zone1`, `bq27000-battery`:** a phantom. The HDQ one-wire driver (`omap_hdq`)
+  can't search its bus, so it always reports a bq27000 fuel gauge (`01-000000000000` in
+  `/sys/bus/w1/devices/`); `bq27xxx_battery_hdq` binds to it, every temperature read fails
+  (`-19`, no such device), and after a few minutes the kernel disables the zone. The Tobi has no
+  battery, so `configs/rootfs-overlay/etc/modprobe.d/overo-no-battery.conf` blacklists
+  `omap_hdq` and `bq27xxx_battery_hdq`. After a reboot only `thermal_zone0` is left and the
+  messages are gone. (`twl4030_ac` and `twl4030_usb` in `/sys/class/power_supply/` are the
+  TWL4030's charger inputs; they stay. The Tobi itself is powered only from its power jack,
+  3.5–5 V per its datasheet.)
+
+The kernel's limits for `cpu-thermal` (`trip_point_*` in its sysfs directory): **80 °C passive**,
+where it slows the CPU through the `cpufreq-cpu0` cooling device (4 steps), and **90 °C
+critical**, where it shuts down cleanly. The 90 °C trip matches TI's condition for running an
+extended-temperature OMAP3530 at 600 MHz (junction ≤ 90 °C, see *CPU voltage*), within the
+sensor's error. On a desk, full load leaves about 9 °C before any slowdown.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -610,6 +636,7 @@ lines during the test script are the kernel's reset on close after hciattach is 
 - [x] Bluetooth headphones: A2DP at 921,600 baud with flow control, reset + attach at boot.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
+- [x] CPU temperature readable (`thermal_zone0`); phantom battery gauge (`thermal_zone1`) blocked.
 - [x] CPU voltage: 600 MHz ran on 1.2 V; patch 0002 lets cpufreq set VDD1 (1.35 V at 600 MHz).
 - [x] WiFi in the card build (`WIFI_CONF`, kept outside the repo). Verified on a fresh card on
       2026-12-16: joined WiFi on first boot, SSH with the key, `iw reg get` shows `country US`.
@@ -629,9 +656,8 @@ lines during the test script are the kernel's reset on close after hciattach is 
       before Linux takes over. Make U-Boot use 500 MHz, or raise VDD1 to 1.35 V first.
 - [ ] Possible: cap the CPU at 550 MHz if the board ever runs hot (see *CPU voltage*: on an
       extended-temperature part, 600 MHz is only supported while the junction stays ≤ 90 °C).
-      Find out whether the kernel can read the OMAP3's temperature sensor. Lead: a boot log
-      had `thermal thermal_zone1: Unable to get temperature, disabling!` (at 259 s), so a
-      thermal zone exists but can't be read; check `/sys/class/thermal/thermal_zone*/type`.
+      The kernel already slows the CPU at 80 °C and shuts down at 90 °C (see 2026-12-17,
+      *CPU temperature*); it read 71 °C after two minutes of full load at 600 MHz.
 - [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
       (would replace the udev rule).
 - [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream;
