@@ -453,7 +453,8 @@ Making it survive reboots took two more pieces in `overo-bluetooth.service`:
   and all. The second attempt works: two "CSR build ID" lines per boot, both services
   active, and the headset reconnected and played after a soft reboot and after a power cycle,
   about a minute after boot finished. `bluetooth.service` starts
-  only once that check passes.
+  only once that check passes. (On December 17 the first attach was traced to the boot window
+  and the service now waits until 70 s after power-on; see that day.)
 
 ### 2026-12-16: WiFi regulatory database
 
@@ -535,6 +536,51 @@ the CPU sits at 125 MHz when idle and reaches 600 MHz only under load, so 23K ho
 means over 2.5 years of continuous full load. Keeping 600 MHz is within spec here. In a hot
 enclosure or outdoors, cap it at 550 MHz (OPP4).
 
+### 2026-12-17: Bluetooth's first attach at boot
+
+Every boot needed two or three attaches before hci0 came up, about 17 s each. Chasing it:
+
+- **The failing attempts lined up with the busiest part of boot.** From
+  `journalctl -o short-monotonic`: the attach started at 42 s, the chip answered at 49 s, the
+  kernel's first command timed out at 51.5 s, all while `libertas` was up and wlan0 was
+  associating; the retry at 72 s worked.
+- **UART counters** (`grep '^1:' /proc/tty/driver/serial`, ttyS1): no overruns (`oe`). About
+  one framing error (`fe`) per attach, on good attaches too: a normal side effect of the speed
+  switch. Breaks (`brk`) only with failed attaches; most likely the chip restarting and
+  talking at 115,200 again after its fault.
+- **Reproducing it on a running board failed** with
+  [`scripts/board/bt-attach-test.sh`](../scripts/board/bt-attach-test.sh) (reset + attach N
+  times, with UART counters):
+
+  | Condition | Attached |
+  |---|---|
+  | Quiet | 20/20 |
+  | CPU hog (`yes > /dev/null`) | 10/10 |
+  | WiFi traffic (iperf3 from the Mac) | 10/10 |
+  | SD card reads (`dd if=/dev/mmcblk0 … iflag=direct`) | 10/10 |
+  | WiFi `ip link set wlan0 down`/`up` with Bluetooth attached | still answered |
+  | Service disabled at boot, started by hand 2 min later | first time |
+
+  WiFi and Bluetooth share the Wi2Wi module's power-on line (the WiFi slot's `vmmc`), but it
+  stayed on through WiFi down/up. ttyS1 uses DMA (`dma0chan30`/`31` in
+  `/sys/kernel/debug/dmaengine/summary`), which SD reads didn't disturb.
+- **`btmon` at boot** (a temporary unit writing `btmon -w` before the attach): the kernel
+  sends Read Local Supported Features (`0x1003`) as its first command, with no HCI Reset before
+  it. The chip says nothing for 0.77 s, then sends a CSR vendor event (`ff`, starting
+  `c3 02 00 0d 00 0d 00 00 10 00 00 37 00 03 00`, which looks like a chip-initiated fault
+  report, fault 0x37, raised 3 times; not confirmed) and `Hardware Error 0xfe`. So the speed
+  switch itself works, and the chip faults on the first command after it.
+
+The trigger inside the boot window is still unknown, but delaying the attach avoids it:
+with `sleep 20` before the reset (attach at about 70 s), three boots out of three attached
+first time. `overo-bluetooth.service` now waits until 70 s after power-on before the reset
+(later starts don't wait) and gives up on an attach after 5 s instead of 15, keeping the
+retry as a safety net.
+
+Side notes: A2DP playback was choppy while that capture ran, most likely from `btmon` writing
+every packet, audio included, to the SD card; remove such captures after use. The `0x0c03 failed: -110`
+lines during the test script are the kernel's reset on close after hciattach is killed.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -563,6 +609,7 @@ enclosure or outdoors, cap it at 550 MHz (OPP4).
 - [x] WiFi polling vs interrupt mode: interrupt mode + udev rule, ~10× the throughput.
 - [x] Bluetooth headphones: A2DP at 921,600 baud with flow control, reset + attach at boot.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
+- [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] CPU voltage: 600 MHz ran on 1.2 V; patch 0002 lets cpufreq set VDD1 (1.35 V at 600 MHz).
 - [x] WiFi in the card build (`WIFI_CONF`, kept outside the repo). Verified on a fresh card on
       2026-12-16: joined WiFi on first boot, SSH with the key, `iw reg get` shows `country US`.
@@ -575,17 +622,16 @@ enclosure or outdoors, cap it at 550 MHz (OPP4).
 - [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
-- [ ] Bluetooth: find why the first attach after boot times out (the retry covers it).
-      Bluetooth is ready and the headset reconnected about a minute after boot finished
-      (checked after a soft reboot and a power cycle). Part of that is the retry: the check
-      waits the full 15 s before giving up on the first attempt (a good attach shows its
-      address within about 2 s), then `RestartSec=2`. A 5 s check would save about 10 s;
-      fixing the first attach would save the rest of the retry.
+- [ ] Bluetooth: the chip faults on its first command when attached during boot (CSR fault
+      0x37 in a vendor event, then hardware error 0xfe). Worked around by attaching at 70 s;
+      the boot-time trigger is still unknown (see 2026-12-17).
 - [ ] U-Boot runs the CPU at 600 MHz on the TWL4030's boot-time 1.2 V for the few seconds
       before Linux takes over. Make U-Boot use 500 MHz, or raise VDD1 to 1.35 V first.
 - [ ] Possible: cap the CPU at 550 MHz if the board ever runs hot (see *CPU voltage*: on an
       extended-temperature part, 600 MHz is only supported while the junction stays ≤ 90 °C).
-      Find out whether the kernel can read the OMAP3's temperature sensor.
+      Find out whether the kernel can read the OMAP3's temperature sensor. Lead: a boot log
+      had `thermal thermal_zone1: Unable to get temperature, disabling!` (at 259 s), so a
+      thermal zone exists but can't be read; check `/sys/class/thermal/thermal_zone*/type`.
 - [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
       (would replace the udev rule).
 - [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream;

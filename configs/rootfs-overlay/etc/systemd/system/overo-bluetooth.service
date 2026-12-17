@@ -5,9 +5,14 @@ After=dev-ttyS1.device
 Before=bluetooth.service
 
 [Service]
-# Load the HCI UART driver first. Left to hciattach, it loads only after the chip has been
-# switched to 921600, and at boot that took long enough that the kernel's first command to
-# the chip timed out ("Opcode 0x1003 failed: -110", then "hardware error 0xfe").
+# At boot, wait until 70 s after power-on, past the busiest part of boot. Attached during it
+# (around 50 s), the chip faults on the kernel's first command at 921600 (a CSR vendor "fault"
+# event, then "hardware error 0xfe"); delayed 20 s, to about 70 s, it attached first time on
+# three boots out of three. CPU load, WiFi traffic, WiFi down/up and SD card reads didn't
+# reproduce the fault on a running board; see docs/journey.md, 2026-12-17. Later starts
+# (a retry, systemctl restart) don't wait.
+ExecStartPre=/bin/sh -c 'u=$(cut -d. -f1 /proc/uptime); [ "$u" -lt 70 ] && sleep $((70 - u)); exit 0'
+# Load the HCI UART driver before the speed switch rather than letting hciattach load it.
 ExecStartPre=/sbin/modprobe hci_uart
 # Reset the chip (gpio_164, Bluetooth nReset: line 4 of the GPIO bank at 49058000,
 # GPIOs 160-191), so it always starts at its default 115200 baud. Without the reset, a soft
@@ -19,9 +24,10 @@ ExecStartPre=/bin/sleep 0.1
 # -n keeps hciattach in the foreground for systemd.
 ExecStart=/usr/bin/hciattach -n -s 115200 /dev/ttyS1 csr 921600 flow
 # Wait until the kernel has set up hci0: it then reports the chip's real address instead of
-# 00:00:00:00:00:00. If that doesn't happen within 15 s, fail, so systemd stops hciattach and
-# starts over with a fresh reset. bluetooth.service waits for this to finish.
-ExecStartPost=/bin/sh -c 'for i in $(seq 30); do a=$(hciconfig hci0 2>/dev/null | grep -o "BD Address: [0-9A-F:]*"); [ -n "$a" ] && [ "$a" != "BD Address: 00:00:00:00:00:00" ] && exit 0; sleep 0.5; done; exit 1'
+# 00:00:00:00:00:00 (about 1 s when it works). If that doesn't happen within 5 s, fail, so
+# systemd stops hciattach and starts over with a fresh reset.
+# bluetooth.service waits for this to finish.
+ExecStartPost=/bin/sh -c 'for i in $(seq 10); do a=$(hciconfig hci0 2>/dev/null | grep -o "BD Address: [0-9A-F:]*"); [ -n "$a" ] && [ "$a" != "BD Address: 00:00:00:00:00:00" ] && exit 0; sleep 0.5; done; exit 1'
 Restart=on-failure
 RestartSec=2
 
