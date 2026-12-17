@@ -516,8 +516,16 @@ adds `cpu0-supply = <&vcc>;` to `cpu@0` in `omap3-overo-base.dtsi`. After it:
 | 600 MHz (`yes > /dev/null`) | `0x3c` | 1.35 V |
 | 550 MHz (stepping down) | `0x36` | 1.275 V |
 
-and `regulator_summary` lists `cpu0-cpu0` under VDD1. U-Boot still starts the CPU at 600 MHz
-on 1.2 V before Linux takes over (open item).
+and `regulator_summary` lists `cpu0-cpu0` under VDD1.
+
+U-Boot, before Linux, is in spec: it runs the CPU at 500 MHz and leaves VDD1 at 1.2 V. Its
+banner ("CPU-OPP2, L3-165MHz, Max CPU Clock 600 MHz") is fixed text per chip type in
+`arch/arm/mach-omap2/omap3/sys_info.c`; "Max CPU Clock" is the chip's rating. The clock
+U-Boot sets comes from the MPU DPLL table in `clocks_omap3.h` (ES2 and later rows):
+MPU = sys_clk × M / (N + 1) / M2, which is 500 MHz for 12, 19.2, 26 and 38.4 MHz inputs and
+600 MHz only for 13 MHz. This board's input is 26 MHz (`busybox devmem 0x48306D40 32`,
+PRM_CLKSEL = 3), so M = 250, N = 12, M2 = 1: 500 MHz. U-Boot's TWL4030 setup on the Overo
+(`twl4030_power_init()`) sets only VAUX3, VPLL2 and VDAC, never VDD1.
 
 How long the chip may run at 600 MHz, from TI's datasheet (SPRS507H, October 2013, §3.3
 *Recommended Operating Conditions*, "POH limitations"; POH = power-on hours):
@@ -637,6 +645,7 @@ sensor's error. On a desk, full load leaves about 9 °C before any slowdown.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] CPU temperature readable (`thermal_zone0`); phantom battery gauge (`thermal_zone1`) blocked.
+- [x] U-Boot's CPU clock checked: 500 MHz on 1.2 V (26 MHz input), in spec.
 - [x] CPU voltage: 600 MHz ran on 1.2 V; patch 0002 lets cpufreq set VDD1 (1.35 V at 600 MHz).
 - [x] WiFi in the card build (`WIFI_CONF`, kept outside the repo). Verified on a fresh card on
       2026-12-16: joined WiFi on first boot, SSH with the key, `iw reg get` shows `country US`.
@@ -652,8 +661,6 @@ sensor's error. On a desk, full load leaves about 9 °C before any slowdown.
 - [ ] Bluetooth: the chip faults on its first command when attached during boot (CSR fault
       0x37 in a vendor event, then hardware error 0xfe). Worked around by attaching at 70 s;
       the boot-time trigger is still unknown (see 2026-12-17).
-- [ ] U-Boot runs the CPU at 600 MHz on the TWL4030's boot-time 1.2 V for the few seconds
-      before Linux takes over. Make U-Boot use 500 MHz, or raise VDD1 to 1.35 V first.
 - [ ] Possible: cap the CPU at 550 MHz if the board ever runs hot (see *CPU voltage*: on an
       extended-temperature part, 600 MHz is only supported while the junction stays ≤ 90 °C).
       The kernel already slows the CPU at 80 °C and shuts down at 90 °C (see 2026-12-17,
