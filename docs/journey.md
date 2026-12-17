@@ -14,7 +14,7 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
 | Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP, on a Pi-only link |
 | WiFi (Marvell 88W8686, libertas) | ✓ | ✓ nReset fix + SDIO interrupts with the controller kept awake; 7–9 Mbit/s; US regulatory rules |
-| Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ attached on ttyS1 at 921,600 baud at boot; A2DP audio to a paired headset (Bose QC35) |
+| Bluetooth (CSR BlueCore4, BT 2.0) | ✓ | ✓ attached on ttyS1 at 921,600 baud at boot; A2DP audio to a paired headset (Bose QC35), and as a speaker for a Mac or phone |
 | Audio (TWL4030) | ✓ | ✓ out (headset driver) and in (AUX), loopback tested; mixer state on the card |
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
 | USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
@@ -129,6 +129,22 @@ If `pair` or `connect` keeps failing (`br-connection-unknown`, "Operation alread
 progress"), `remove` the device in `bluetoothctl`, reset the headset's pairing list, and pair
 again. To carry a pairing to a new card instead, copy `/var/lib/bluetooth/00:19:88:0B:1A:56/`
 (this board's adapter) from the old card and `systemctl restart bluetooth`.
+
+**Bluetooth speaker** (a Mac or phone playing through the board's audio out). The chip is
+Bluetooth 2.0, so pairing uses a PIN (`0000` unless the other side asks for another), which
+the board's agent has to enter: in an interactive `bluetoothctl`,
+
+```
+agent KeyboardDisplay
+default-agent
+discoverable on          # for 3 minutes
+pairable on
+```
+
+then pair from the Mac or phone (the board shows up as "Speaker", then "overo"); when
+`bluetoothctl` asks `Enter PIN code:`, type the same PIN as the other side. Then
+`trust <address>`, so it reconnects by itself, and pick "overo" as the sound output.
+`bluealsa-aplay` plays the stream to the audio out.
 
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
@@ -615,6 +631,32 @@ critical**, where it shuts down cleanly. The 90 °C trip matches TI's condition 
 extended-temperature OMAP3530 at 600 MHz (junction ≤ 90 °C, see *CPU voltage*), within the
 sensor's error. On a desk, full load leaves about 9 °C before any slowdown.
 
+### 2026-12-17: Bluetooth speaker
+
+The other direction from the headphones: a Mac streaming to the board, played on the Tobi's
+audio out, like a Bluetooth speaker.
+
+- **User namespaces.** `bluealsa-aplay`, the player for incoming streams, sandboxes itself
+  with `PrivateUsers=`, which failed on our kernel (see 2026-12-16). `CONFIG_USER_NS=y` is
+  now in `configs/linux-overo.config` (`omap2plus_defconfig` already had `CONFIG_NAMESPACES`
+  and the other namespace types) and the card build no longer masks the unit. After a kernel
+  rebuild (delete `$LINUX_WORK/build/.config` first, so the fragment is merged again) and new
+  modules, `systemctl --failed` is empty and `bluealsa-aplay` runs.
+- **Device class.** With the board discoverable, neither a phone nor the Mac listed it.
+  `bluetoothctl show`: `Class: 0x004c0000`, major class 0 (uncategorized) with Telephony,
+  Capturing and Rendering service bits from the registered profiles. Phones hide
+  uncategorized devices. `Class = 0x200414` in `/etc/bluetooth/main.conf` (Audio/Video,
+  Loudspeaker, Audio service) fixed it: the Mac listed a speaker. The card build now sets it.
+- **Legacy PIN pairing.** The Mac asked for a PIN (offering `0000`), and with a
+  `NoInputNoOutput` agent the board dropped the connection (reason 2, ended locally). The
+  CSR BlueCore4 is Bluetooth 2.0, older than Secure Simple Pairing (2.1), so every pairing
+  uses a PIN; pairing with the Bose worked because BlueZ tries `0000` by itself when the
+  board starts the pairing with a headset. With `agent KeyboardDisplay`, `bluetoothctl` asked
+  for the PIN, `0000` on both sides paired, and `trust` made it stick.
+- **Result:** the Mac lists "overo" with a speaker icon; music from iTunes plays out of the
+  Tobi's audio out. (A 2.0 chip sends no name in its inquiry response, so the Mac first shows
+  "Speaker", from the class, until it asks for the name.)
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -644,6 +686,7 @@ sensor's error. On a desk, full load leaves about 9 °C before any slowdown.
 - [x] Bluetooth headphones: A2DP at 921,600 baud with flow control, reset + attach at boot.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
+- [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
 - [x] CPU temperature readable (`thermal_zone0`); phantom battery gauge (`thermal_zone1`) blocked.
 - [x] U-Boot's CPU clock checked: 500 MHz on 1.2 V (26 MHz input), in spec.
 - [x] CPU voltage: 600 MHz ran on 1.2 V; patch 0002 lets cpufreq set VDD1 (1.35 V at 600 MHz).
@@ -652,9 +695,8 @@ sensor's error. On a desk, full load leaves about 9 °C before any slowdown.
 
 ## Open items
 
-- [ ] Possible: enable `CONFIG_USER_NS=y` in `configs/linux-overo.config` and unmask
-      `bluealsa-aplay`, so a phone can play through the board over Bluetooth (A2DP sink).
-      It would also let other systemd units use `PrivateUsers=` sandboxing.
+- [ ] Bluetooth speaker without a person at `bluetoothctl`: an agent that answers incoming
+      legacy-PIN pairing with a fixed PIN, and discoverable/pairable when wanted.
 - [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.

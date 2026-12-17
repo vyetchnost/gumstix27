@@ -86,12 +86,6 @@ done
 # Enable our services (what "systemctl enable" would link).
 mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/overo-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/"
-# Mask bluealsa-aplay (what "systemctl mask" does). It plays audio a phone streams *to* the
-# board, which we don't use, and its sandbox (PrivateUsers=) needs user namespaces, which our
-# kernel doesn't have, so it fails at every boot. Sending audio to headphones uses the
-# bluealsa service, not this one.
-ln -sf /dev/null "$R/etc/systemd/system/bluealsa-aplay.service"
-
 if [ -n "${SSH_PUBKEY:-}" ]; then
   install -d -m 700 "$R/root/.ssh"
   printf '%s\n' "$SSH_PUBKEY" > "$R/root/.ssh/authorized_keys"
@@ -106,6 +100,13 @@ chroot "$R" update-alternatives --set regulatory.db /lib/firmware/regulatory.db-
 if [ -n "${WIFI_COUNTRY:-}" ]; then
   echo "options cfg80211 ieee80211_regdom=$WIFI_COUNTRY" > "$R/etc/modprobe.d/cfg80211.conf"
 fi
+
+# Bluetooth: announce the board as an audio device (Class of Device 0x200414: Audio/Video,
+# Loudspeaker, Audio service), so phones and Macs list it as a speaker; BlueZ's default leaves
+# major class 0 (uncategorized), which phones hide. bluealsa-aplay plays what they stream to
+# the audio out.
+sed -i -E 's/^#?[[:space:]]*Class[[:space:]]*=.*/Class = 0x200414/' "$R/etc/bluetooth/main.conf"
+grep -q '^Class = 0x200414' "$R/etc/bluetooth/main.conf" || { echo "main.conf: Class not set" >&2; exit 1; }
 
 # WiFi: wlan0 by DHCP; the network itself only if build-card.sh passed in a wpa_supplicant
 # config (it lives outside the repo).
