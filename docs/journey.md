@@ -130,21 +130,19 @@ progress"), `remove` the device in `bluetoothctl`, reset the headset's pairing l
 again. To carry a pairing to a new card instead, copy `/var/lib/bluetooth/00:19:88:0B:1A:56/`
 (this board's adapter) from the old card and `systemctl restart bluetooth`.
 
-**Bluetooth speaker** (a Mac or phone playing through the board's audio out). The chip is
-Bluetooth 2.0, so pairing uses a PIN (`0000` unless the other side asks for another), which
-the board's agent has to enter: in an interactive `bluetoothctl`,
+**Bluetooth speaker** (a Mac or phone playing through the board's audio out). Nothing to
+type on the board. About 75 s after power-on (once Bluetooth is up) the board is discoverable
+and pairable for `BT_PAIRING_WINDOW` seconds (180 by default); to reopen the window later, run
+`overo-bt-pair [seconds]` on the board. Pair from the Mac or phone (it shows up as "Speaker",
+then "overo") and give the PIN `BT_PIN` (default `0000`, which Macs offer by themselves);
+`overo-bt-agent` answers on the board's side. Then pick "overo" as the sound output.
+`bluealsa-aplay` plays the stream to the audio out. Devices already paired reconnect at any
+time, window or not. `journalctl -u overo-bt-agent` shows each pairing ("Passkey found") and
+each audio connection it allowed.
 
-```
-agent KeyboardDisplay
-default-agent
-discoverable on          # for 3 minutes
-pairable on
-```
-
-then pair from the Mac or phone (the board shows up as "Speaker", then "overo"); when
-`bluetoothctl` asks `Enter PIN code:`, type the same PIN as the other side. Then
-`trust <address>`, so it reconnects by itself, and pick "overo" as the sound output.
-`bluealsa-aplay` plays the stream to the audio out.
+To pair by hand instead (for example with the agent stopped): in an interactive
+`bluetoothctl`, `agent KeyboardDisplay`, `default-agent`, `discoverable on`, `pairable on`,
+pair from the other side, type the same PIN at `Enter PIN code:`, then `trust <address>`.
 
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
@@ -657,6 +655,44 @@ audio out, like a Bluetooth speaker.
   Tobi's audio out. (A 2.0 chip sends no name in its inquiry response, so the Mac first shows
   "Speaker", from the class, until it asks for the name.)
 
+### 2026-12-18: Headless speaker pairing
+
+Pairing the Mac needed someone at `bluetoothctl` to type the PIN. Now the board does it:
+
+- **`overo-bt-agent.service`** runs `bt-agent` from `bluez-tools` (added to the packages) with
+  `-p /etc/bluetooth/overo-pins`, a file of `<address, alias or *> <PIN>` lines. The card
+  build writes `* $BT_PIN` there (mode 600). From the bluez-tools source: it answers a PIN
+  request from the file (address, then alias, then `*`); without a terminal it accepts nothing
+  else; and it allows a service connection only from a paired device.
+- **`overo-bt-pairing.service`** runs `/usr/local/bin/overo-bt-pair` once when the adapter
+  appears (both services are wanted by `bluetooth.target`, which systemd starts when hci0
+  shows up). The script waits until the adapter is powered, then sets bluetoothd's
+  `DiscoverableTimeout` and `PairableTimeout` to `$PAIRING_WINDOW` (from
+  `/etc/default/overo-bluetooth`, written from `BT_PAIRING_WINDOW`) and turns `Discoverable`
+  and `Pairable` on with `busctl`; bluetoothd turns them off when the time runs out. The same
+  script, run by hand, reopens the window (`overo-bt-pair 60`).
+
+Three things went wrong on the way:
+
+- **`-c NoInputNoOutput` never got asked.** The Mac said "Connection rejected"; `btmon` showed
+  the chip's `PIN Code Request` reaching bluetoothd (`MGMT Event: PIN Code Request`) and then
+  nothing. Run in the foreground, the agent printed nothing either. The same had happened
+  with `bluetoothctl`'s `NoInputNoOutput` agent the day before. With `-c KeyboardOnly`, an
+  agent that can "type" a PIN, the foreground agent printed `Passkey found`, then allowed the
+  Mac's A2DP (`…110d`) and AVRCP (`…110e`) connections, and the Mac played.
+- **`-d` throws its output away.** Daemon mode closes stdout and stderr, so nothing reached the
+  journal. The service runs it in the foreground; its prompts exist only for Secure Simple
+  Pairing (2.1), which this chip can't do.
+- **Shutdown waited 90 s** for `overo-bt-agent` to stop (bluetoothd had stopped first and the
+  agent didn't exit). `TimeoutStopSec=5` in the unit.
+
+Re-pairing needs both sides cleared: `bluetoothctl remove <address>` on the board and "Forget
+This Device" on the Mac. If only one side forgets, the other still has the old link key and
+they refuse each other.
+
+Tested: removed on both sides, rebooted, the window opened on its own after boot, and the
+Mac paired with `0000` and played with nothing typed on the board.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -687,6 +723,7 @@ audio out, like a Bluetooth speaker.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
+- [x] Headless speaker pairing: PIN agent (`bt-agent`) and a pairing window after boot.
 - [x] CPU temperature readable (`thermal_zone0`); phantom battery gauge (`thermal_zone1`) blocked.
 - [x] U-Boot's CPU clock checked: 500 MHz on 1.2 V (26 MHz input), in spec.
 - [x] CPU voltage: 600 MHz ran on 1.2 V; patch 0002 lets cpufreq set VDD1 (1.35 V at 600 MHz).
@@ -695,8 +732,6 @@ audio out, like a Bluetooth speaker.
 
 ## Open items
 
-- [ ] Bluetooth speaker without a person at `bluetoothctl`: an agent that answers incoming
-      legacy-PIN pairing with a fixed PIN, and discoverable/pairable when wanted.
 - [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.

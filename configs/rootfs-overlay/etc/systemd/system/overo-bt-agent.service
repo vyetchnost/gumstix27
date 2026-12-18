@@ -1,0 +1,22 @@
+[Unit]
+Description=Bluetooth pairing agent: answer PIN requests from the PIN file
+Requires=bluetooth.service
+After=bluetooth.service
+
+[Service]
+# The CSR chip is Bluetooth 2.0, so every pairing uses a legacy PIN. bt-agent (bluez-tools)
+# answers each PIN request from /etc/bluetooth/overo-pins ("* 0000": any device, PIN 0000;
+# written by the card build from BT_PIN in configs/card.conf) and lets only paired devices
+# connect to the audio services.
+# KeyboardOnly: an agent that can "type" a PIN. With NoInputNoOutput, bluetoothd never asked
+# the agent and incoming pairing hung at the chip's PIN Code Request.
+# In the foreground (no -d) its messages go to the journal: "Passkey found", then one line per
+# service it allows. Its prompts are only for Secure Simple Pairing (Bluetooth 2.1), which
+# this chip can't do; with no terminal they would read nothing and refuse.
+ExecStart=/usr/bin/bt-agent -c KeyboardOnly -p /etc/bluetooth/overo-pins
+Restart=on-failure
+# It doesn't exit on SIGTERM within systemd's 90 s if bluetoothd has stopped first.
+TimeoutStopSec=5
+
+[Install]
+WantedBy=bluetooth.target

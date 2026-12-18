@@ -86,6 +86,15 @@ done
 # Enable our services (what "systemctl enable" would link).
 mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/overo-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/"
+# Headless Bluetooth speaker pairing: the PIN agent and the pairing window after boot, both
+# started when the adapter appears (bluetooth.target).
+mkdir -p "$R/etc/systemd/system/bluetooth.target.wants"
+ln -sf /etc/systemd/system/overo-bt-agent.service "$R/etc/systemd/system/bluetooth.target.wants/"
+ln -sf /etc/systemd/system/overo-bt-pairing.service "$R/etc/systemd/system/bluetooth.target.wants/"
+install -d -m 0755 "$R/etc/bluetooth"
+printf '# Written by the card build from BT_PIN in configs/card.conf.\n# <device address, alias or *> <PIN>\n* %s\n' "${BT_PIN:-0000}" > "$R/etc/bluetooth/overo-pins"
+chmod 0600 "$R/etc/bluetooth/overo-pins"
+printf '# Written by the card build from configs/card.conf.\nPAIRING_WINDOW=%s\n' "${BT_PAIRING_WINDOW:-180}" > "$R/etc/default/overo-bluetooth"
 if [ -n "${SSH_PUBKEY:-}" ]; then
   install -d -m 700 "$R/root/.ssh"
   printf '%s\n' "$SSH_PUBKEY" > "$R/root/.ssh/authorized_keys"

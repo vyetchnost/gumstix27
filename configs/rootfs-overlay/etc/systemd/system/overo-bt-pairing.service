@@ -1,0 +1,14 @@
+[Unit]
+Description=Open the Bluetooth pairing window after boot
+Requires=bluetooth.service overo-bt-agent.service
+After=bluetooth.service overo-bt-agent.service
+
+[Service]
+# Discoverable and pairable for PAIRING_WINDOW seconds (/etc/default/overo-bluetooth), then
+# closed again by bluetoothd. Devices already paired can reconnect at any time. Reopen the
+# window later with: overo-bt-pair [seconds]
+Type=oneshot
+ExecStart=/usr/local/bin/overo-bt-pair
+
+[Install]
+WantedBy=bluetooth.target

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Open the Bluetooth pairing window: discoverable and pairable for N seconds, after which
+# bluetoothd closes it by itself. Devices already paired can reconnect at any time.
+#
+#   overo-bt-pair [seconds]     (default: PAIRING_WINDOW in /etc/default/overo-bluetooth)
+#
+# Pair from the phone or Mac with the PIN in /etc/bluetooth/overo-pins; overo-bt-agent
+# answers the PIN request.
+set -eu
+PAIRING_WINDOW=180
+[ -r /etc/default/overo-bluetooth ] && . /etc/default/overo-bluetooth
+T=${1:-$PAIRING_WINDOW}
+A=/org/bluez/hci0
+prop() { busctl set-property org.bluez "$A" org.bluez.Adapter1 "$@"; }
+
+# At boot the adapter may not be powered yet; Discoverable can only be set once it is.
+i=0
+until busctl get-property org.bluez "$A" org.bluez.Adapter1 Powered 2>/dev/null | grep -q true; do
+  i=$((i + 1))
+  [ "$i" -ge 30 ] && { echo "overo-bt-pair: hci0 not powered after 15 s" >&2; exit 1; }
+  sleep 0.5
+done
+
+prop DiscoverableTimeout u "$T"
+prop PairableTimeout u "$T"
+prop Pairable b true
+prop Discoverable b true
+echo "Bluetooth pairing open for $T s: pair from the phone or Mac with the PIN in /etc/bluetooth/overo-pins."
