@@ -18,7 +18,7 @@ U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Audio (TWL4030) | ✓ | ✓ out (headset driver) and in (AUX), loopback tested; mixer state on the card |
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
 | USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
-| USB OTG port (MUSB + TWL4030) | ✓ host-only (2.6.34) | ✓ host-only, like 2010 (`USB_OTG_MODE=host`); OTG role switching broken |
+| USB OTG port (MUSB + TWL4030) | ✓ host-only (2.6.34) | ✓ USB network gadget with NAT (`USB_OTG_MODE=peripheral`, default) or host-only; OTG role switching broken |
 
 **Network**: the Tobi's Ethernet is a point-to-point link to the Raspberry Pi 4 only
 (board `192.168.2.3`, Pi `192.168.2.2`; `ETH_ADDRESS` in `configs/card.conf`). Everything else,
@@ -143,6 +143,12 @@ each audio connection it allowed.
 To pair by hand instead (for example with the agent stopped): in an interactive
 `bluetoothctl`, `agent KeyboardDisplay`, `default-agent`, `discoverable on`, `pairable on`,
 pair from the other side, type the same PIN at `Enter PIN code:`, then `trust <address>`.
+
+**USB network gadget** (with `USB_OTG_MODE=peripheral`). Plug the Tobi's mini-USB OTG port
+into a computer: it shows up there as a wired network interface ("Overo network" on a Mac),
+gets an address by DHCP (10.55.0.11 and up) and reaches the network through the board's
+WiFi or Ethernet. Set that interface to DHCP on the computer. The board is `10.55.0.1` on its
+side (`ssh root@10.55.0.1`).
 
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
@@ -693,6 +699,58 @@ they refuse each other.
 Tested: removed on both sides, rebooted, the window opened on its own after boot, and the
 Mac paired with `0000` and played with nothing typed on the board.
 
+### 2026-12-20: USB network gadget
+
+The OTG port as a USB network adapter: plugged into an older MacBook (USB-A, WiFi off), the
+board gives it an address and NATs its traffic out through the board's WiFi. True dual-role
+OTG isn't needed for this: the port only has to be a device, and the HOST port already covers
+USB devices. So the card build now defaults to `USB_OTG_MODE=peripheral` (`mode <2>`).
+
+Nothing in the kernel had to change. Our config already has the MUSB controller in dual-role
+build (`CONFIG_USB_MUSB_DUAL_ROLE=y`), the configfs gadget framework with ECM, NCM and RNDIS
+functions (`CONFIG_USB_CONFIGFS_ECM=y` and friends; the legacy `g_ether` module isn't built),
+and nftables with NAT and masquerade (`NF_TABLES`, `NFT_NAT`, `NFT_MASQ`, `NFT_CT` as
+modules).
+
+The pieces, all in `configs/rootfs-overlay/`:
+
+- **`/usr/local/bin/overo-usb-gadget`** builds a CDC-ECM gadget in configfs ("Overo
+  network" from "gumstix27", Linux Foundation `1d6b:0104`) with fixed, locally administered
+  MAC addresses (`02:00:4f:56:52:01` on the computer, `…:02` for `usb0`), so the computer sees
+  the same interface every time, and attaches it to the controller (`musb-hdrc.1.auto`).
+  `overo-usb-gadget stop` removes it. `overo-usb-gadget.service` runs it at boot; the card
+  build enables it only in peripheral mode.
+- **`/etc/systemd/network/30-usb0.network`**: `usb0` is `10.55.0.1/24`; networkd's DHCP
+  server hands out `10.55.0.11`–`.30` with the board as router and DNS server;
+  `IPMasquerade=ipv4` adds the nftables NAT.
+- **`resolved.conf.d/50-usb0.conf`**: `DNSStubListenerExtra=10.55.0.1`, so systemd-resolved
+  answers the computer's DNS queries.
+- **`networkd.conf.d/50-forwarding.conf`**: `IPv4Forwarding=yes`. Forwarding has to be on
+  for the interface the replies come in on (wlan0) as well as for usb0.
+
+A host-mode card leaves out the last three files.
+
+What went wrong on the way:
+
+- **A cable plugged in before the gadget was attached was never seen.** With the gadget
+  attached, the Mac showed nothing at all, not even in System Information; the controller
+  stayed in `b_idle` (`/sys/bus/platform/devices/musb-hdrc.1.auto/mode`), although the power
+  chip saw the 5 V (the PHY's `vbus` attribute said `on`, and its battery charger woke up).
+  Unplugging and replugging enumerated it at once (`high-speed config #1`, `activate ecm`). So
+  did a software replug, `echo disconnect`, then `connect`, to
+  `/sys/class/udc/musb-hdrc.1.auto/soft_connect`, which the script now does after attaching.
+  With that, a cable plugged in at boot connects by itself.
+- **Removing the gadget with `usb0` up oopsed the kernel.** Detaching from the controller first
+  and then removing the function shut `usb0` down after the gadget was gone; `u_ether`'s
+  `eth_stop()` logs through `DBG()`, which is `dev_dbg(&dev->gadget->dev, …)`, and with the
+  gadget NULL that dereferenced address `0x48` (oops in `dev_driver_string`, from `rmdir` in
+  configfs). The debug call is compiled in because `omap2plus_defconfig` sets
+  `CONFIG_USB_GADGET_DEBUG=y`. The script now takes `usb0` down before detaching.
+
+Tested on the MacBook with the board rebooted and the cable left in: DHCP address with router
+`10.55.0.1`, `ping 10.55.0.1`, `ping 1.1.1.1` (NAT) and `curl -sI https://debian.org` (DNS and
+HTTPS through the board); SSH to `root@10.55.0.1`.
+
 ## Debugging notes worth keeping
 
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
@@ -723,6 +781,7 @@ Mac paired with `0000` and played with nothing typed on the board.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
+- [x] USB network gadget on the OTG port, with DHCP and NAT for the computer.
 - [x] Headless speaker pairing: PIN agent (`bt-agent`) and a pairing window after boot.
 - [x] CPU temperature readable (`thermal_zone0`); phantom battery gauge (`thermal_zone1`) blocked.
 - [x] U-Boot's CPU clock checked: 500 MHz on 1.2 V (26 MHz input), in spec.
@@ -732,9 +791,6 @@ Mac paired with `0000` and played with nothing typed on the board.
 
 ## Open items
 
-- [ ] Dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
-      host session from `b_idle`, and with that patched the device's connect is still not seen.
-      Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
 - [ ] Bluetooth: the chip faults on its first command when attached during boot (CSR fault
       0x37 in a vendor event, then hardware error 0xfe). Worked around by attaching at 70 s;
       the boot-time trigger is still unknown (see 2026-12-17).
@@ -748,3 +804,10 @@ Mac paired with `0000` and played with nothing typed on the board.
       the DAT1 wake-up interrupt too, once done.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
+- [ ] Check after the next kernel and card build: `CONFIG_USB_GADGET_DEBUG` off (no more
+      gadget debug lines), `twl4030_charger` blacklisted (no more "battery temperature").
+- [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in
+      `eth_stop()` when the function is removed with the interface up; 2026-12-20).
+- [ ] Last: dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
+      host session from `b_idle`, and with that patched the device's connect is still not seen.
+      Compare the PHY and MUSB register setup with the working 2.6.34 kernel.

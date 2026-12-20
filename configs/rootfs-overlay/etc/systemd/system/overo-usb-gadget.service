@@ -1,0 +1,13 @@
+[Unit]
+Description=USB network gadget on the OTG port (CDC-ECM)
+After=sys-kernel-config.mount
+
+[Service]
+# The card build enables this only with USB_OTG_MODE=peripheral in configs/card.conf.
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/overo-usb-gadget
+ExecStop=/usr/local/bin/overo-usb-gadget stop
+
+[Install]
+WantedBy=multi-user.target

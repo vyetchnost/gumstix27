@@ -1,0 +1,18 @@
+# The OTG port as a USB network gadget (overo-usb-gadget): the board is 10.55.0.1 on usb0,
+# hands the computer an address by DHCP, and NATs its traffic out through wlan0 or eth0.
+[Match]
+Name=usb0
+
+[Network]
+Address=10.55.0.1/24
+DHCPServer=yes
+# NAT (nftables masquerade) for traffic from usb0 leaving through other interfaces.
+IPMasquerade=ipv4
+
+[DHCPServer]
+PoolOffset=10
+PoolSize=20
+EmitRouter=yes
+EmitDNS=yes
+# systemd-resolved answers on 10.55.0.1 too (resolved.conf.d/50-usb0.conf).
+DNS=10.55.0.1

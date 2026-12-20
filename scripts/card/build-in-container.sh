@@ -86,6 +86,15 @@ done
 # Enable our services (what "systemctl enable" would link).
 mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/overo-bluetooth.service "$R/etc/systemd/system/multi-user.target.wants/"
+# USB network gadget on the OTG port, only in peripheral mode. Otherwise drop its network,
+# DNS and forwarding files, so a host-mode card doesn't route between interfaces.
+if [ "${USB_OTG_MODE:-otg}" = peripheral ]; then
+  ln -sf /etc/systemd/system/overo-usb-gadget.service "$R/etc/systemd/system/multi-user.target.wants/"
+else
+  rm -f "$R/etc/systemd/network/30-usb0.network" \
+        "$R/etc/systemd/resolved.conf.d/50-usb0.conf" \
+        "$R/etc/systemd/networkd.conf.d/50-forwarding.conf"
+fi
 # Headless Bluetooth speaker pairing: the PIN agent and the pairing window after boot, both
 # started when the adapter appears (bluetooth.target).
 mkdir -p "$R/etc/systemd/system/bluetooth.target.wants"

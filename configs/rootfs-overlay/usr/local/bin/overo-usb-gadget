@@ -1,0 +1,68 @@
+#!/bin/sh
+# Make the OTG port a USB network adapter (CDC-ECM): plugged into a computer, the board shows
+# up there as an Ethernet interface, and as usb0 here. Needs the OTG port in peripheral mode
+# (USB_OTG_MODE=peripheral in configs/card.conf, mode <2> in uEnv.txt's fdtfixup).
+#
+#   overo-usb-gadget          set up the gadget and attach it to the USB controller
+#   overo-usb-gadget stop     detach and remove it
+#
+# Uses the kernel's configfs gadget framework (libcomposite, usb_f_ecm).
+set -eu
+G=/sys/kernel/config/usb_gadget/overo
+
+# Fixed, locally administered MAC addresses (02:...), so the computer sees the same
+# interface every time: "host" is the computer's end, "dev" is usb0 on the board.
+HOST_ADDR=02:00:4f:56:52:01
+DEV_ADDR=02:00:4f:56:52:02
+
+stop() {
+  [ -d "$G" ] || return 0
+  # Take usb0 down while the gadget is still attached. If it is still up when the function is
+  # removed, u_ether's eth_stop() logs about the gadget after it has gone, and with
+  # CONFIG_USB_GADGET_DEBUG (on in omap2plus_defconfig) that is a NULL pointer oops.
+  ifname=$(cat "$G/functions/ecm.usb0/ifname" 2>/dev/null || true)
+  [ -n "$ifname" ] && ip link set "$ifname" down 2>/dev/null || true
+  echo "" > "$G/UDC" 2>/dev/null || true
+  rm -f "$G/configs/c.1/ecm.usb0"
+  rmdir "$G/configs/c.1/strings/0x409" "$G/configs/c.1" 2>/dev/null || true
+  rmdir "$G/functions/ecm.usb0" "$G/strings/0x409" "$G" 2>/dev/null || true
+}
+
+if [ "${1:-}" = stop ]; then stop; exit 0; fi
+
+modprobe libcomposite
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+stop
+
+UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+[ -n "$UDC" ] || { echo "overo-usb-gadget: no USB device controller (is the OTG port in peripheral mode?)" >&2; exit 1; }
+
+mkdir "$G"
+echo 0x1d6b > "$G/idVendor"     # Linux Foundation
+echo 0x0104 > "$G/idProduct"    # Multifunction Composite Gadget
+echo 0x0100 > "$G/bcdDevice"
+echo 0x0200 > "$G/bcdUSB"
+mkdir "$G/strings/0x409"
+echo "gumstix27" > "$G/strings/0x409/manufacturer"
+echo "Overo network" > "$G/strings/0x409/product"
+cat /etc/machine-id 2>/dev/null | cut -c1-16 > "$G/strings/0x409/serialnumber" || true
+
+mkdir "$G/functions/ecm.usb0"
+echo "$HOST_ADDR" > "$G/functions/ecm.usb0/host_addr"
+echo "$DEV_ADDR" > "$G/functions/ecm.usb0/dev_addr"
+
+mkdir "$G/configs/c.1"
+mkdir "$G/configs/c.1/strings/0x409"
+echo "ECM network" > "$G/configs/c.1/strings/0x409/configuration"
+echo 100 > "$G/configs/c.1/MaxPower"   # mA; the board has its own power supply
+ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/"
+
+echo "$UDC" > "$G/UDC"
+
+# If the cable was already plugged in (at boot, say), the controller missed the plug event and
+# stays idle (b_idle); disconnecting and reconnecting the data line starts the session.
+sleep 1
+echo disconnect > "/sys/class/udc/$UDC/soft_connect"
+sleep 1
+echo connect > "/sys/class/udc/$UDC/soft_connect"
+echo "USB network gadget on $UDC: $(cat "$G/functions/ecm.usb0/ifname") here, $HOST_ADDR on the computer"
