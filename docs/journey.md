@@ -718,7 +718,7 @@ The pieces, all in `configs/rootfs-overlay/`:
   network" from "gumstix27", Linux Foundation `1d6b:0104`) with fixed, locally administered
   MAC addresses (`02:00:4f:56:52:01` on the computer, `…:02` for `usb0`), so the computer sees
   the same interface every time, and attaches it to the controller (`musb-hdrc.1.auto`).
-  `overo-usb-gadget stop` removes it. `overo-usb-gadget.service` runs it at boot; the card
+  `overo-usb-gadget stop` detaches it (see below). `overo-usb-gadget.service` runs it at boot; the card
   build enables it only in peripheral mode.
 - **`/etc/systemd/network/30-usb0.network`**: `usb0` is `10.55.0.1/24`; networkd's DHCP
   server hands out `10.55.0.11`–`.30` with the board as router and DNS server;
@@ -745,11 +745,15 @@ What went wrong on the way:
   `eth_stop()` logs through `DBG()`, which is `dev_dbg(&dev->gadget->dev, …)`, and with the
   gadget NULL that dereferenced address `0x48` (oops in `dev_driver_string`, from `rmdir` in
   configfs). The debug call is compiled in because `omap2plus_defconfig` sets
-  `CONFIG_USB_GADGET_DEBUG=y`. The script now takes `usb0` down before detaching.
+  `CONFIG_USB_GADGET_DEBUG=y`. Taking `usb0` down first didn't help (the same oops on
+  `systemctl restart`; most likely networkd set it up again). So `overo-usb-gadget stop` now
+  only detaches the gadget from the controller, which is safe, and the next start reattaches
+  the existing gadget; the ECM function is never removed while the system runs.
 
 Tested on the MacBook with the board rebooted and the cable left in: DHCP address with router
 `10.55.0.1`, `ping 10.55.0.1`, `ping 1.1.1.1` (NAT) and `curl -sI https://debian.org` (DNS and
-HTTPS through the board); SSH to `root@10.55.0.1`.
+HTTPS through the board); SSH to `root@10.55.0.1`. With the detach-only stop, `systemctl restart
+overo-usb-gadget` comes back in `b_peripheral` with no oops.
 
 ## Debugging notes worth keeping
 
