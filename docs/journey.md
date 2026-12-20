@@ -697,7 +697,9 @@ This Device" on the Mac. If only one side forgets, the other still has the old l
 they refuse each other.
 
 Tested: removed on both sides, rebooted, the window opened on its own after boot, and the
-Mac paired with `0000` and played with nothing typed on the board.
+Mac paired with `0000` and played with nothing typed on the board. On 2026-12-20 an older
+MacBook paired the same way, and its volume keys set the playback volume on the board
+(AVRCP volume, which bluealsa applies to the stream).
 
 ### 2026-12-20: USB network gadget
 
@@ -786,6 +788,8 @@ overo-usb-gadget` comes back in `b_peripheral` with no oops.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
 - [x] USB network gadget on the OTG port, with DHCP and NAT for the computer.
+- [x] `CONFIG_USB_GADGET_DEBUG` off (checked after a kernel rebuild: no gadget debug lines).
+- [x] `twl4030_charger` blacklisted: no more "battery temperature out of range".
 - [x] Headless speaker pairing: PIN agent (`bt-agent`) and a pairing window after boot.
 - [x] CPU temperature readable (`thermal_zone0`); phantom battery gauge (`thermal_zone1`) blocked.
 - [x] U-Boot's CPU clock checked: 500 MHz on 1.2 V (26 MHz input), in spec.
@@ -808,8 +812,9 @@ overo-usb-gadget` comes back in `b_peripheral` with no oops.
       the DAT1 wake-up interrupt too, once done.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
-- [ ] Check after the next kernel and card build: `CONFIG_USB_GADGET_DEBUG` off (no more
-      gadget debug lines), `twl4030_charger` blacklisted (no more "battery temperature").
+- [ ] `omap_intc_handle_irq: spurious irq!` now and then (three sightings, no visible effect):
+      an interrupt that was gone by the time the kernel read it. Check whether it lines up
+      with Bluetooth or WiFi activity if it gets more frequent.
 - [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in
       `eth_stop()` when the function is removed with the interface up; 2026-12-20).
 - [ ] Last: dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
