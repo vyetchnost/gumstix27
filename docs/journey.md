@@ -799,24 +799,24 @@ overo-usb-gadget` comes back in `b_peripheral` with no oops.
 
 ## Open items
 
-- [ ] Bluetooth: the chip faults on its first command when attached during boot (CSR fault
-      0x37 in a vendor event, then hardware error 0xfe). Worked around by attaching at 70 s;
-      the boot-time trigger is still unknown (see 2026-12-17).
-- [ ] Possible: cap the CPU at 550 MHz if the board ever runs hot (see *CPU voltage*: on an
-      extended-temperature part, 600 MHz is only supported while the junction stays ≤ 90 °C).
-      The kernel already slows the CPU at 80 °C and shuts down at 90 °C (see 2026-12-17,
-      *CPU temperature*); it read 71 °C after two minutes of full load at 600 MHz.
 - [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
       (would replace the udev rule).
 - [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream;
       the DAT1 wake-up interrupt too, once done.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
+- [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in
+      `eth_stop()` when the function is removed with the interface up; 2026-12-20).
+- [ ] Possible: cap the CPU at 550 MHz if the board ever runs hot (see *CPU voltage*: on an
+      extended-temperature part, 600 MHz is only supported while the junction stays ≤ 90 °C).
+      The kernel already slows the CPU at 80 °C and shuts down at 90 °C (see 2026-12-17,
+      *CPU temperature*); it read 71 °C after two minutes of full load at 600 MHz.
 - [ ] `omap_intc_handle_irq: spurious irq!` now and then (three sightings, no visible effect):
       an interrupt that was gone by the time the kernel read it. Check whether it lines up
       with Bluetooth or WiFi activity if it gets more frequent.
-- [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in
-      `eth_stop()` when the function is removed with the interface up; 2026-12-20).
+- [ ] Bluetooth: the chip faults on its first command when attached during boot (CSR fault
+      0x37 in a vendor event, then hardware error 0xfe). Worked around by attaching at 70 s;
+      the boot-time trigger is still unknown (see 2026-12-17).
 - [ ] Last: dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
       Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
