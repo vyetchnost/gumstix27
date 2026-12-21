@@ -847,8 +847,7 @@ dropped the device-tree patch. Not tried: `cap-sd-highspeed` to run the 1-bit bu
 
 ## Open items
 
-- [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream;
-      the DAT1 wake-up interrupt too, once done.
+- [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
 - [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in
