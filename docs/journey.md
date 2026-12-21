@@ -241,7 +241,8 @@ Die ID: `48220004000000000403d0a31900900b`. The rootfs read ran at about 120 kB/
 - `omap2plus_defconfig` covers the board. Our additions are in `configs/linux-overo.config`:
   the `-overo` version suffix and `CONFIG_DYNAMIC_DEBUG`.
 - **First boot stalled at 0.4 s, inside `__omap_hwmod_setup_all`.** `initcall_debug` and
-  `omap_hwmod.dyndbg=+p` showed the last step as `mmc3: disabling clocks`. The culprit was
+  `omap_hwmod.dyndbg=+p` showed the last step as `mmc3: disabling clocks` (the OMAP's MMC3
+  controller, by TI's numbering; unused on the Tobi). The culprit was
   **`earlycon`**: it writes to UART3 and busy-waits for the UART to be ready, and module setup
   apparently cuts a clock it depends on, so it spins forever. Without `earlycon` the same
   kernel boots straight through. (A missing `stdout-path` in the Overo DT was a suspect but
@@ -331,7 +332,8 @@ December 15 by `hciattach` at 921,600 baud; see *Bluetooth headphones*.)
 #### WiFi: polling vs interrupt mode
 
 Polling showed up as `ksdioirqd/mmc1` in `top`, so we compared it with interrupt mode
-(`cap-sdio-irq` kept) with the mmc2 controller held out of runtime suspend, so it never misses
+(`cap-sdio-irq` kept) with the WiFi's SD controller (the OMAP's MMC2, `480b4000.mmc`, Linux
+`mmc1`) held out of runtime suspend, so it never misses
 the card's interrupts. The controller was kept awake with a udev rule setting
 `power/control` to `on` for `480b4000.mmc` before libertas loads.
 
@@ -759,6 +761,16 @@ overo-usb-gadget` comes back in `b_peripheral` with no oops.
 
 ## Debugging notes worth keeping
 
+- **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
+  device tree count the OMAP3's controllers from 1; Linux counts the hosts it registers from 0:
+
+  | OMAP controller | Address | Linux host | On the Tobi |
+  |---|---|---|---|
+  | MMC1 | `4809c000.mmc` | `mmc0` | microSD card (`mmcblk0`) |
+  | MMC2 | `480b4000.mmc` | `mmc1` | Wi2Wi WiFi over SDIO (`mmc1:0001:1`) |
+  | MMC3 | `480ad000.mmc` | — | unused (disabled in the device tree, so no device at all) |
+
+
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
   *before* power-on.
 - **Chainloading a U-Boot**: `dcache off; mmc rescan; fatload mmc 0 0x80800000 u2020.bin; go 0x80800000`.
@@ -799,7 +811,8 @@ overo-usb-gadget` comes back in `b_peripheral` with no oops.
 
 ## Open items
 
-- [ ] SDIO DAT1 wake-up interrupt for mmc2, so the controller can runtime-suspend again
+- [ ] SDIO DAT1 wake-up interrupt for the WiFi's SD controller (OMAP MMC2, `480b4000.mmc`,
+      Linux `mmc1`), so it can runtime-suspend again
       (would replace the udev rule).
 - [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream;
       the DAT1 wake-up interrupt too, once done.
