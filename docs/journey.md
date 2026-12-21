@@ -793,6 +793,46 @@ throughput on a wall-powered board, so we rolled back to 4-bit with the udev rul
 dropped the device-tree patch. Not tried: `cap-sd-highspeed` to run the 1-bit bus at
 48 MHz, if the 8686 supports SD high speed.
 
+### 2026-12-21: Patches sent upstream
+
+Both kernel patches were still needed in mainline (7.4 plus the start of the 7.5 merge window),
+so they went to the OMAP device-tree maintainers as a two-patch series, from
+`patches/upstream/v1/`:
+
+1. **"ARM: dts: ti: omap: overo: fix polarity of the WiFi nReset regulator"**, with
+   `Fixes: 94647a30124e ("ARM: dts: omap3-overo: Enable WiFi/BT combo")` (2014, where the
+   regulator came from) and `Cc: stable@vger.kernel.org`. A 2015 patch (Laurent Pinchart,
+   "Fix regulator enable GPIO polarity", never merged) read the regulator the other way and
+   flagged the GPIO active low, which would keep "enabled" meaning "held in reset"; the
+   cover letter mentions it.
+2. **"ARM: dts: ti: omap: overo: add the CPU supply for voltage scaling"**, with the VDD1
+   readings from 2026-12-16.
+
+Both carry `Signed-off-by` from the sender and note that they were tested on 6.18.67. Recipients
+from `scripts/get_maintainer.pl`: the OMAP device-tree maintainers (Aaro Koskinen, Andreas
+Kemnade, Kevin Hilman, Roger Quadros, Tony Lindgren), the device-tree binding maintainers,
+`linux-omap@vger.kernel.org` and `devicetree@vger.kernel.org`.
+
+How it was sent, with b4 (`pipx install b4`) from a shallow mainline clone on the
+case-sensitive volume (`/Volumes/gumstix-linux/mainline`):
+
+```sh
+git config b4.send-endpoint-web https://lkml.kernel.org/_b4_submit
+patatt genkey                        # then add the [patatt] lines it prints to git config
+b4 send --web-auth-new               # then: b4 send --web-auth-verify <string from the email>
+b4 prep -n overo-fixes -f HEAD
+git am ~/src/gumstix27/patches/upstream/v1/000*.patch
+b4 prep --edit-cover                 # paste patches/upstream/v1/cover-letter.txt
+b4 prep --auto-to-cc
+b4 prep --check                      # only "Unknown commit id": the clone is shallow
+b4 send --reflect                    # to yourself first
+b4 send
+```
+
+Replies come by email; the thread is on lore:
+<https://lore.kernel.org/linux-omap/20261221-overo-fixes-v1-0-7de627965441@gmail.com/T/>. A requested
+change becomes a v2: amend the commits on the `b4/overo-fixes` branch and `b4 send` again.
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -833,6 +873,7 @@ dropped the device-tree patch. Not tried: `cap-sd-highspeed` to run the 1-bit bu
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
+- [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.
 - [x] SDIO DAT1 wake-up for the WiFi's SD controller: works only on a 1-bit bus, too slow;
       kept the udev rule (see 2026-12-21).
 - [x] USB network gadget on the OTG port, with DHCP and NAT for the computer.
@@ -847,7 +888,9 @@ dropped the device-tree patch. Not tried: `cap-sd-highspeed` to run the 1-bit bu
 
 ## Open items
 
-- [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream.
+- [ ] Follow up on the upstream series (sent 2026-12-21, `patches/upstream/v1/`, [thread](https://lore.kernel.org/linux-omap/20261221-overo-fixes-v1-0-7de627965441@gmail.com/T/)): answer
+      review on the linux-omap list, send a v2 with `b4` if asked; once merged, drop
+      `patches/linux/0001` and `0002` when `configs/linux.version` moves past it.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
 - [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in

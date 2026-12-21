@@ -1,0 +1,18 @@
+ARM: dts: ti: omap: overo: WiFi nReset polarity and CPU supply
+
+Two device tree fixes for the Gumstix Overo, found while bringing up an
+Overo FE (OMAP3530 ES3.1) on a Tobi with Linux 6.18.
+
+Patch 1 makes the on-board W3CBW003C WiFi work: its nReset regulator
+lacks enable-active-high, so enabling it as the vqmmc-supply of mmc2
+holds the module in reset and the card never initialises. A 2015 patch
+read the same regulator the other way round and changed the GPIO flag
+to active low [1]; that was not merged, and it would keep "enabled"
+meaning "held in reset".
+
+Patch 2 adds cpu0-supply, so cpufreq raises VDD1 for 550 and 600 MHz
+instead of running them at the 1.2 V the TWL4030 starts with.
+
+Both were tested on Linux 6.18.67; they apply unchanged to mainline.
+
+[1] https://lists.infradead.org/pipermail/linux-arm-kernel/2015-October/376698.html
