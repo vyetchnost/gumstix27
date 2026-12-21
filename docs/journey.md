@@ -351,8 +351,9 @@ raises about 160 controller interrupts per second (beacons, other devices' broad
 
 So patch `0002` was dropped, and `cap-sdio-irq` stays as in mainline. The udev rule is in
 [`configs/rootfs-overlay/etc/udev/rules.d/50-overo-wifi-mmc.rules`](../configs/rootfs-overlay/etc/udev/rules.d/50-overo-wifi-mmc.rules).
-A described SDIO DAT1 wake-up interrupt would let the controller suspend again; that remains
-future work and is the fix worth sending upstream.
+A described SDIO DAT1 wake-up interrupt would let the controller suspend again. Tried on
+2026-12-21: it works only with the bus 1 bit wide, which costs a quarter to a third of the
+throughput, so the udev rule stays.
 
 Also: the SSH client's `LANG` (here `en_GB.UTF-8`, from the Pi) made perl warn on the board,
 which only had the C locale. The card build now installs `locales` and generates
@@ -759,6 +760,39 @@ Tested on the MacBook with the board rebooted and the cable left in: DHCP addres
 HTTPS through the board); SSH to `root@10.55.0.1`. With the detach-only stop, `systemctl restart
 overo-usb-gadget` comes back in `b_peripheral` with no oops.
 
+### 2026-12-21: SDIO DAT1 wake-up (tried, not kept)
+
+The udev rule from 2026-12-14 keeps the WiFi's SD controller (OMAP MMC2, `480b4000.mmc`,
+Linux `mmc1`) from runtime-suspending, because a suspended controller missed the card's SDIO
+interrupts (`command 0x0006 timed out`). The proper alternative is a wake-up interrupt on
+the DAT1 pad, which the SDIO card pulls low to interrupt, so a suspended controller is
+woken. Mainline does this for the OMAP3 EVM's mmc2 with
+`interrupts-extended = <&intc 86 &omap3_pmx_core 0x12e>`; on the Overo, DAT1 of MMC2 is
+pad `0x215e`, also offset `0x12e` from the core pin controller at `0x2030`. `omap_hsmmc`
+takes the second interrupt as a dedicated wake IRQ, and OMAP3 can wake from the pad
+directly (only am33xx needs DAT1 remuxed to a GPIO).
+
+- **4-bit bus, rule removed:** the timeouts came back within a minute. The wake-up was wired
+  correctly (`480b4000.mmc:wakeup` on pinctrl pad 302 in `/proc/interrupts`, and the PRCM
+  I/O wake-up chain `pm_io` had fired), but its count stayed 0. In 4-bit mode an SDIO card
+  can signal an interrupt on DAT1 only in the interrupt period between transfers, timed by
+  the SD clock, which stops when the controller suspends; signalling without the clock
+  (asynchronous interrupt) came with SDIO 3.0, newer than the Marvell 8686.
+- **1-bit bus** (`fdt set /ocp@68000000/mmc@480b4000 bus-width <1>` in `uEnv.txt`, where
+  DAT1 is a dedicated interrupt line the card can pull at any time): no timeouts, the
+  wake-up interrupt counted up, and the controller went `suspended`/`active` by itself. But
+  the bus ran at 25 MHz, 1 bit wide, and iperf3 dropped:
+
+  | | 4-bit + udev rule | 1-bit + DAT1 wake-up |
+  |---|---|---|
+  | Mac → board | 8.33 Mbit/s | 6.59 Mbit/s (one 1 s stall) |
+  | Board → Mac | 8.70 Mbit/s | 5.45 Mbit/s (flat 5.24 per second) |
+
+Saving a few milliwatts of controller clock isn't worth a quarter to a third of the WiFi
+throughput on a wall-powered board, so we rolled back to 4-bit with the udev rule and
+dropped the device-tree patch. Not tried: `cap-sd-highspeed` to run the 1-bit bus at
+48 MHz, if the 8686 supports SD high speed.
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -799,6 +833,8 @@ overo-usb-gadget` comes back in `b_peripheral` with no oops.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
+- [x] SDIO DAT1 wake-up for the WiFi's SD controller: works only on a 1-bit bus, too slow;
+      kept the udev rule (see 2026-12-21).
 - [x] USB network gadget on the OTG port, with DHCP and NAT for the computer.
 - [x] `CONFIG_USB_GADGET_DEBUG` off (checked after a kernel rebuild: no gadget debug lines).
 - [x] `twl4030_charger` blacklisted: no more "battery temperature out of range".
@@ -811,9 +847,6 @@ overo-usb-gadget` comes back in `b_peripheral` with no oops.
 
 ## Open items
 
-- [ ] SDIO DAT1 wake-up interrupt for the WiFi's SD controller (OMAP MMC2, `480b4000.mmc`,
-      Linux `mmc1`), so it can runtime-suspend again
-      (would replace the udev rule).
 - [ ] Send the WiFi nReset polarity fix (patch 0001) and the CPU supply (patch 0002) upstream;
       the DAT1 wake-up interrupt too, once done.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
