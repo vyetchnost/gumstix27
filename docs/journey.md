@@ -874,6 +874,12 @@ letter are in `patches/upstream/v2/`. Sent with b4: on the `b4/overo-fixes` bran
 `b4 prep --edit-cover` with a "Changes in v2" section, then `--auto-to-cc`, `--check`,
 `b4 send --reflect` and `b4 send` (b4 numbers it v2 by itself).
 
+Andreas answered the reply: the regulator dates from when device trees were handled less
+strictly and OMAP was an early adopter; and the wake-up question "needs some more careful
+thoughts" (he had trouble with this chip too). Left open upstream: on mainline, without our
+udev rule, mmc2 runtime-suspends and the WiFi stalls; the choices are the 1-bit bus, polling,
+or keeping the controller awake, which has no device-tree property today.
+
 An AI review bot (Sashiko) then suggested a `Fixes:` tag for patch 2:
 `Fixes: 1e633d713b64 ("ARM: dts: OMAP34xx/35xx: Add CPU OPP table")`, the 2013 commit that
 created `omap34xx.dtsi` with the 550 and 600 MHz operating points and switched
@@ -931,6 +937,48 @@ The Docker image gained `python3-setuptools`, `libgnutls28-dev` and `uuid-dev` f
 U-Boot's host tools. `scripts/build-uboot.sh` reuses an existing `out/build/u-boot*/.config`,
 so remove those directories after switching branches.
 
+### 2026-12-22: U-Boot 2027.01, memory, NAND (read) and USB
+
+Seven more patches on top of the port, in `patches/u-boot/`, tested by chainloading
+`2027.01-rc5-00008`, NAND untouched:
+
+- **0002, memory size.** The first `MLO` reported `DRAM: 256 MiB` (Linux: 233 MB free). The
+  SPL reads the board revision (GPIOs 112, 113, 115) to pick the memory timings, but it runs
+  before driver model is up, so `gpio_request()` failed and the default (128 MB per chip
+  select) was used. SPL now reads the GPIO4 input register directly: `DRAM: 512 MiB`, Linux
+  487 MB free.
+- **0003, NAND (read) and USB.** `nand`, `mtdparts` with the 2010 layout (`xloader`, `uboot`,
+  `environ`, `linux` 4 MB, `rootfs`), and EHCI on the HOST port with USB storage and keyboard.
+  The 2010 software wrote U-Boot, kernel and rootfs with **software** Hamming ECC (only the
+  X-Loader with the boot ROM's hardware ECC), so the hardware ECC scheme gave "Bad compare"
+  errors; `NAND_OMAP_ECCSCHEME_HAM1_CODE_SW` reads them cleanly. `nand read` + `crc32` match
+  the backup in `backups/overo-20261210-0526/`: `uboot` `8da82578`, `linux` `bcff9dbc`. The
+  X-Loader block reports ECC error -74 (wrong ECC scheme for it) but its data still matches
+  (`ec7dd958`). The board code switches on the USB port power (GPIO 168).
+- **0004, nop-phy without clocks** (generic, upstream candidate). The HOST port's ULPI PHY is a
+  `usb-nop-xceiv` with no clocks in the device tree, and U-Boot's nop-phy driver failed with
+  `Failed to get clk: -2`, so EHCI wasn't probed. Clocks are now optional.
+- **0005, PHY reset in ehci-omap** (generic, upstream candidate). The driver-model EHCI driver
+  looked the PHYs up but never reset or initialised them, so the PHY stayed in reset (its
+  active-low reset GPIO 183 read as logical 1 in `gpio status`) and only the root hub was
+  found. As the pre-DM driver did, the PHYs are now held in reset while the host is set up and
+  released afterwards.
+- **0006, USB host clocks.** `ehci_clocks_enable()` was only called from SPL, which has no
+  USB; the board's `board_usb_init()` now calls it.
+- **0007, USB keyboard and an unset `stdin`** (generic, upstream candidate). With the keyboard
+  plugged in, `usb start` hung right after `USB KBD: register.`: the driver passes
+  `env_get("stdin")` to `strstr()`, and with `stdin` unset that reads address 0, which on the
+  OMAP3 is GPMC space and stalls the bus. It now leaves the console alone when `stdin` isn't
+  set. Found with a debug build (`#define DEBUG` in `common/usb*.c`, `printf`s around the
+  interrupt transfer) and a run with only the receiver plugged in.
+- **0008, console variables**: the default environment sets `stdin`, `stdout` and `stderr` to
+  `serial`.
+
+Result: `usb start` finds the hub (Genesys 05e3:0608), the Logitech receiver (12 Mb/s, behind
+the hub's transaction translator) and the Kingston stick (480 Mb/s); `ls usb 0:1` lists the
+backup stick's ext4 partition; after `setenv stdin serial,usbkbd`, typing on the USB keyboard
+works alongside the serial console.
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -946,6 +994,7 @@ so remove those directories after switching branches.
 - **Stopping U-Boot**: both U-Boots have a 0-second countdown, so press space repeatedly
   *before* power-on.
 - **Chainloading a U-Boot**: `dcache off; mmc rescan; fatload mmc 0 0x80800000 u2020.bin; go 0x80800000`.
+- **U-Boot's `gpio status` shows logical values**: an active-low reset line at `1` is asserted.
 - **Device-tree experiments without rebuilding**: add `fdt addr ${fdtaddr}; fdt resize 512; fdt set …`
   or `fdt rm …` before `bootz` in `uEnv.txt`'s `uenvcmd`. Keep a `uEnv.txt.orig`.
 - **Dynamic debug** is on in our kernel: e.g. `omap_hwmod.dyndbg=+p` on the command line, or
@@ -973,6 +1022,8 @@ so remove those directories after switching branches.
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
 - [x] U-Boot 2027.01-rc5 with the Overo on driver model: chainloaded, then MLO + u-boot.img from
       the card, Debian boots (2026-12-22).
+- [x] U-Boot 2027: 512 MiB detected, NAND reads match the backup, USB host with storage and
+      keyboard (2026-12-22).
 - [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.
 - [x] SDIO DAT1 wake-up for the WiFi's SD controller: works only on a 1-bit bus, too slow;
       kept the udev rule (see 2026-12-21).
@@ -992,10 +1043,13 @@ so remove those directories after switching branches.
       review on the linux-omap list, send a v2 with `b4` if asked; once merged, drop
       `patches/linux/0001` and `0002` when `configs/linux.version` moves past it.
 - [ ] U-Boot: move `overo-2027` from v2027.01-rc5 to the v2027.01 tag when it is released.
-- [ ] U-Boot: NAND (read at least) and USB (EHCI on the HOST port) on the new port.
 - [ ] U-Boot: Overo Storm (DM37xx) and the other expansion boards: an `-u-boot.dtsi` for each
       device tree, or a FIT with several; today one build for the OMAP3530 on a Tobi.
-- [ ] U-Boot: send the Overo port upstream (with `Signed-off-by`, after NAND/USB if wanted).
+- [ ] U-Boot: send the Overo port upstream (with `Signed-off-by`), and the generic fixes
+      on their own: nop-phy without clocks (0004), ehci-omap PHY reset (0005), usb_kbd unset
+      `stdin` (0007).
+- [ ] U-Boot: NAND writes stay off until the 2010 contents no longer matter (the 2010 layout
+      uses software Hamming ECC; Linux 6.18 uses BCH8).
 - [ ] Possible: drop the `xloader/u-boot.bin` variant (only for the 2011 X-Loader in NAND,
       which the boot ROM never reaches while a card has `MLO`).
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.

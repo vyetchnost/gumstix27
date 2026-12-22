@@ -1,0 +1,66 @@
+From 836d923a078e15041f9ac50808214914130fdf9f Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Tue, 22 Dec 2026 11:44:02 -0700
+Subject: [PATCH 1/2] usb: ehci-omap: reset the ULPI PHYs around the host setup
+ again
+
+Before the driver model conversion, omap_ehci_hcd_init() held the PHYs in
+reset (CONFIG_OMAP_EHCI_PHYn_RESET_GPIO) while it reset and configured the
+UHH and TLL, and released them afterwards. The DM driver looks the PHYs up
+but never resets or initialises them, so a ULPI PHY is only taken out of
+reset once, by its own probe, before the host is set up, and on the Gumstix
+Overo nothing behind the EHCI port is ever detected. Put the PHYs in reset
+at the start (generic_phy_reset) and release them after the port setup
+(generic_phy_init), as the old code did.
+---
+ drivers/usb/host/ehci-omap.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/drivers/usb/host/ehci-omap.c b/drivers/usb/host/ehci-omap.c
+index a95fcad0..b5817e87 100644
+--- a/drivers/usb/host/ehci-omap.c
++++ b/drivers/usb/host/ehci-omap.c
+@@ -148,6 +148,7 @@ struct ehci_omap_priv_data {
+ static int omap_ehci_hcd_init(int index, struct omap_usbhs_board_data *usbhs_pdata,
+ 			      struct udevice *dev)
+ {
++	struct ehci_omap_priv_data *priv = dev_get_priv(dev);
+ 	int ret;
+ 	unsigned int i, reg = 0, rev = 0;
+ 
+@@ -157,6 +158,11 @@ static int omap_ehci_hcd_init(int index, struct omap_usbhs_board_data *usbhs_pda
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* Put the PHYs in RESET */
++	for (i = 0; i < OMAP_HS_USB_PORTS; i++)
++		if (generic_phy_valid(&priv->phy[i]))
++			generic_phy_reset(&priv->phy[i]);
++
+ 	/* Hold the PHY in RESET for enough time till DIR is high */
+ 	/* Refer: ISSUE1 */
+ 	udelay(10);
+@@ -238,6 +244,20 @@ static int omap_ehci_hcd_init(int index, struct omap_usbhs_board_data *usbhs_pda
+ 		if (is_ehci_hsic_mode(usbhs_pdata->port_mode[i]))
+ 			omap_usbhs_hsic_init(i);
+ 
++	/*
++	 * Refer ISSUE1:
++	 * Hold the PHY in RESET for enough time till
++	 * PHY is settled and ready, then take it out of reset
++	 */
++	udelay(10);
++	for (i = 0; i < OMAP_HS_USB_PORTS; i++) {
++		if (!generic_phy_valid(&priv->phy[i]))
++			continue;
++		ret = generic_phy_init(&priv->phy[i]);
++		if (ret)
++			return ret;
++	}
++
+ 	/*
+ 	 * Refer ISSUE1:
+ 	 * Hold the PHY in RESET for enough time till
+-- 
+2.43.0
+

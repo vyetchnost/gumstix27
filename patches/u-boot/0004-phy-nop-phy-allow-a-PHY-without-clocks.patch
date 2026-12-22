@@ -1,0 +1,32 @@
+From f4bb7d35b3d41af8d87107fa060f80e2d29378ca Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Tue, 22 Dec 2026 11:34:40 -0700
+Subject: [PATCH] phy: nop-phy: allow a PHY without clocks
+
+The usb-nop-xceiv binding makes clocks optional, but with CONFIG_CLK the
+probe fails when the node has none: clk_get_bulk() returns -ENOENT and the
+PHY is never usable ('Failed to get clk: -2'). The Gumstix Overo's EHCI PHY
+(hsusb2_phy) has a reset GPIO and no clocks. Treat -ENOENT as an empty list.
+---
+ drivers/phy/nop-phy.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/phy/nop-phy.c b/drivers/phy/nop-phy.c
+index 286171cb..ad646996 100644
+--- a/drivers/phy/nop-phy.c
++++ b/drivers/phy/nop-phy.c
+@@ -63,7 +63,10 @@ static int nop_phy_probe(struct udevice *dev)
+ 
+ 	if (CONFIG_IS_ENABLED(CLK)) {
+ 		ret = clk_get_bulk(dev, &priv->bulk);
+-		if (ret < 0) {
++		/* clocks are optional: a PHY without them has an empty list */
++		if (ret == -ENOENT) {
++			priv->bulk.count = 0;
++		} else if (ret < 0) {
+ 			dev_err(dev, "Failed to get clk: %d\n", ret);
+ 			return ret;
+ 		}
+-- 
+2.43.0
+

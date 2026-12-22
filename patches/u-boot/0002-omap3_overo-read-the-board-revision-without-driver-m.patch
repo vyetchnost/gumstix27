@@ -1,0 +1,59 @@
+From 2056119b19255b7aa6ba43c25a5f5561d9a0b2bd Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Tue, 22 Dec 2026 11:27:21 -0700
+Subject: [PATCH 2/3] omap3_overo: read the board revision without driver model
+ in SPL
+
+SPL picks the memory timings by board revision in board_init_f(), before
+driver model is up, so gpio_request() fails there and the default timings
+(128 MiB per chip select) were used: 256 MiB instead of 512 MiB on a
+revision 1 board, with its error message printed before the console exists.
+Read the revision GPIOs from bank 4's input register directly in SPL;
+s_init() has already set the pin mux and enabled the bank's clocks.
+---
+ board/gumstix/overo/common.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/board/gumstix/overo/common.c b/board/gumstix/overo/common.c
+index 6d802279..0866ec5d 100644
+--- a/board/gumstix/overo/common.c
++++ b/board/gumstix/overo/common.c
+@@ -18,6 +18,7 @@
+ #include <asm/arch/mux.h>
+ #include <asm/arch/sys_proto.h>
+ #include <asm/gpio.h>
++#include <asm/arch/gpio.h>
+ #include <asm/mach-types.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -316,10 +317,27 @@ int spl_start_uboot(void)
+  * Routine: get_board_revision
+  * Description: Returns the board revision
+  */
++/*
++ * Board revision: GPIOs 112, 113 and 115 (bank 4, bits 16, 17 and 19).
++ *
++ * SPL needs it for the memory timings before driver model is up, so read the
++ * bank's input register directly there; s_init() has already set the pin mux
++ * and enabled the bank's clocks.
++ */
++#define OVERO_GPIO_DATAIN		0x38
++
+ int get_board_revision(void)
+ {
+ 	int revision;
+ 
++	if (IS_ENABLED(CONFIG_XPL_BUILD)) {
++		u32 datain = readl(OMAP34XX_GPIO4_BASE + OVERO_GPIO_DATAIN);
++
++		return ((datain >> 19) & 1) << 2 |	/* GPIO 115 */
++		       ((datain >> 17) & 1) << 1 |	/* GPIO 113 */
++		       ((datain >> 16) & 1);		/* GPIO 112 */
++	}
++
+ 	if (!gpio_request(112, "") &&
+ 	    !gpio_request(113, "") &&
+ 	    !gpio_request(115, "")) {
+-- 
+2.43.0
+

@@ -1,0 +1,45 @@
+From 7dfc991127ebb1fc43a080170d7f29a94754dbad Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Tue, 22 Dec 2026 11:44:02 -0700
+Subject: [PATCH 2/2] omap3_overo: enable the USB host clocks in
+ board_usb_init()
+
+ehci_clocks_enable() is only called from s_init(), which runs in SPL, and
+SPL is built without USB, so U-Boot proper never switched on the USBHOST
+and USBTLL clocks.
+---
+ board/gumstix/overo/overo.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/board/gumstix/overo/overo.c b/board/gumstix/overo/overo.c
+index f7a8d569..fdf16544 100644
+--- a/board/gumstix/overo/overo.c
++++ b/board/gumstix/overo/overo.c
+@@ -16,6 +16,7 @@
+ #include <i2c.h>
+ #include <init.h>
+ #include <twl4030.h>
++#include <usb.h>
+ #include <linux/delay.h>
+ #include <asm/io.h>
+ #include <asm/arch/mem.h>
+@@ -298,3 +299,16 @@ int misc_init_r(void)
+ 
+ 	return 0;
+ }
++
++#if CONFIG_IS_ENABLED(USB_EHCI_OMAP)
++/*
++ * The USB host clocks are switched on in s_init(), which runs in SPL only,
++ * and SPL is built without USB.
++ */
++int board_usb_init(int index, enum usb_init_type init)
++{
++	ehci_clocks_enable();
++
++	return 0;
++}
++#endif
+-- 
+2.43.0
+

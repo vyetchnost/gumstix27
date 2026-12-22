@@ -1,0 +1,99 @@
+From 62fa3142e026182715d450ac33d368d8f4d2306b Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Tue, 22 Dec 2026 11:27:21 -0700
+Subject: [PATCH 3/3] omap3_overo: NAND (read) and USB host on the EHCI port
+
+Add the NAND with the board's partition layout (16-bit bus, 2 KiB pages,
+128 KiB blocks) and software 1-bit Hamming ECC, as the 2010-2012 software
+wrote U-Boot, the kernel and the root filesystem (the X-Loader in the first
+blocks uses the boot ROM's hardware ECC), and the EHCI host port: the DM
+driver reads port2-mode from the device tree and the usb-nop-xceiv PHY
+driver handles its reset GPIO; the board code switches on the port's power
+(GPIO 168), which the PHY driver does not. USB storage and keyboard support.
+---
+ board/gumstix/overo/overo.c   | 10 ++++++++++
+ configs/omap3_overo_defconfig | 22 ++++++++++++++++++++++
+ include/configs/omap3_overo.h |  9 +++++++++
+ 3 files changed, 41 insertions(+)
+
+diff --git a/board/gumstix/overo/overo.c b/board/gumstix/overo/overo.c
+index 7f43c739..f7a8d569 100644
+--- a/board/gumstix/overo/overo.c
++++ b/board/gumstix/overo/overo.c
+@@ -48,6 +48,7 @@
+ #define GUMSTIX_NO_EEPROM		0xffffffff
+ 
+ #define OVERO_GPIO_LAN_RESET		64
++#define OVERO_GPIO_USBH_CPEN		168
+ 
+ static struct {
+ 	unsigned int device_vendor;
+@@ -279,6 +280,15 @@ int misc_init_r(void)
+ 	if (expansion_config.content == 1)
+ 		env_set(expansion_config.env_var, expansion_config.env_setting);
+ 
++	/*
++	 * Power for the USB host port (hsusb2_power in the device tree). The
++	 * usb-nop-xceiv PHY driver takes the PHY out of reset but does not
++	 * switch its vcc-supply.
++	 */
++	if (CONFIG_IS_ENABLED(USB_EHCI_OMAP) &&
++	    !gpio_request(OVERO_GPIO_USBH_CPEN, "usbh_cpen"))
++		gpio_direction_output(OVERO_GPIO_USBH_CPEN, 1);
++
+ 	omap_die_id_display();
+ 
+ 	if (get_cpu_family() == CPU_OMAP34XX)
+diff --git a/configs/omap3_overo_defconfig b/configs/omap3_overo_defconfig
+index 9d4781b8..f8cf09ba 100644
+--- a/configs/omap3_overo_defconfig
++++ b/configs/omap3_overo_defconfig
+@@ -41,3 +41,25 @@ CONFIG_SMC911X_32_BIT=y
+ CONFIG_TWL4030_LED=y
+ CONFIG_FAT_WRITE=y
+ # CONFIG_SPL_NAND_SUPPORT is not set
++CONFIG_CMD_NAND=y
++CONFIG_CMD_MTDPARTS=y
++CONFIG_MTDIDS_DEFAULT="nand0=omap2-nand.0"
++CONFIG_MTDPARTS_DEFAULT="mtdparts=omap2-nand.0:512k(xloader),1792k(uboot),256k(environ),4m(linux),-(rootfs)"
++CONFIG_MTD=y
++CONFIG_MTD_RAW_NAND=y
++CONFIG_NAND_OMAP_GPMC=y
++CONFIG_NAND_OMAP_ECCSCHEME_HAM1_CODE_SW=y
++CONFIG_SYS_NAND_BLOCK_SIZE=0x20000
++CONFIG_SYS_NAND_PAGE_SIZE=0x800
++CONFIG_SYS_NAND_OOBSIZE=0x40
++CONFIG_SYS_NAND_BUSWIDTH_16BIT=y
++CONFIG_CMD_USB=y
++CONFIG_USB=y
++CONFIG_USB_EHCI_HCD=y
++CONFIG_USB_EHCI_OMAP=y
++CONFIG_PHY=y
++CONFIG_NOP_PHY=y
++CONFIG_USB_STORAGE=y
++CONFIG_USB_KEYBOARD=y
++CONFIG_SYS_STDIO_DEREGISTER=y
++CONFIG_CONSOLE_MUX=y
+diff --git a/include/configs/omap3_overo.h b/include/configs/omap3_overo.h
+index 9b668f6e..2ae6ebf3 100644
+--- a/include/configs/omap3_overo.h
++++ b/include/configs/omap3_overo.h
+@@ -10,6 +10,15 @@
+ 
+ #include <configs/ti_omap3_common.h>
+ 
++/*
++ * NAND: software 1-bit Hamming ECC (the default layout), as the 2010-2012
++ * software wrote U-Boot, the kernel and the root filesystem; the X-Loader in
++ * the first blocks was written with the boot ROM's hardware ECC instead.
++ */
++#if defined(CONFIG_MTD_RAW_NAND)
++#define CFG_SYS_FLASH_BASE		NAND_BASE
++#endif /* CONFIG_MTD_RAW_NAND */
++
+ #define BOOTENV_DEV_LEGACY_MMC(devtypeu, devtypel, instance) \
+ 	"bootcmd_" #devtypel #instance "=" \
+ 	"setenv mmcdev " #instance "; " \
+-- 
+2.43.0
+

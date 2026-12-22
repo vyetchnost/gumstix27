@@ -1,0 +1,32 @@
+From e6840f5563ecb34d280e66ecea20f672b4c87a74 Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Tue, 22 Dec 2026 12:09:52 -0700
+Subject: [PATCH 2/2] omap3_overo: set stdin, stdout and stderr in the default
+ environment
+
+The board uses CONFIG_SYS_CONSOLE_IS_IN_ENV but did not set the console
+variables, so they stayed unset until saved. Set them to serial, as the
+console is; add usbkbd to stdin by hand to type on a USB keyboard.
+
+Signed-off-by: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+---
+ include/configs/omap3_overo.h | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/include/configs/omap3_overo.h b/include/configs/omap3_overo.h
+index 2ae6ebf3..066d76a0 100644
+--- a/include/configs/omap3_overo.h
++++ b/include/configs/omap3_overo.h
+@@ -47,6 +47,9 @@
+ 	"bootfile=zImage\0" \
+ 	"bootpart=0:2\0" \
+ 	"optargs=\0" \
++	"stdin=serial\0" \
++	"stdout=serial\0" \
++	"stderr=serial\0" \
+ 	BOOTENV
+ 
+ #endif /* __CONFIG_H */
+-- 
+2.43.0
+
