@@ -277,8 +277,10 @@ Die ID: `48220004000000000403d0a31900900b`. The rootfs read ran at about 120 kB/
    fixed regulator used as `vqmmc`, defined without `enable-active-high`. So "enabled" means
    driven low: the MMC core held the module in reset exactly while probing it. Confirmed by
    adding the property from U-Boot (`fdt set /regulator-w3cbw003c-wifi-nreset enable-active-high`):
-   `wlan0` appeared. Fix:
-   [`patches/linux/0001-…`](../patches/linux/0001-ARM-dts-ti-omap-overo-fix-polarity-of-the-WiFi-nReset-regulator.patch).
+   `wlan0` appeared. Fix: `enable-active-high` at first; since 2026-12-22, after review
+   upstream, the regulator is replaced by an `mmc-pwrseq-simple` node with
+   `reset-gpios = <&gpio1 16 GPIO_ACTIVE_LOW>`:
+   [`patches/linux/0001-…`](../patches/linux/0001-ARM-dts-ti-omap-overo-use-mmc-pwrseq-simple-for-the-WiFi-nReset.patch).
 2. **`command 0x0006 timed out` … `Received CMD_RESP with invalid sequence`.** `cap-sdio-irq` is
    set but no wake-up interrupt for SDIO DAT1 is described, so `omap_hsmmc` misses the card's
    interrupts while runtime suspended, and responses arrive late. Removing `cap-sdio-irq`
@@ -833,6 +835,52 @@ Replies come by email; the thread is on lore:
 <https://lore.kernel.org/linux-omap/20261221-overo-fixes-v1-0-7de627965441@gmail.com/T/>. A requested
 change becomes a v2: amend the commits on the `b4/overo-fixes` branch and `b4 send` again.
 
+### 2026-12-22: Upstream review, v2
+
+Andreas Kemnade (OMAP device-tree maintainer) replied to patch 1: why is nReset a regulator in
+the first place? A reset line in front of an SDIO card is described with `mmc-pwrseq-simple`.
+He also suggested checking a wake-up interrupt (`interrupts-extended` with
+`&omap3_pmx_core`).
+
+v2 of patch 1 (`patches/upstream/v2/`, and in place of our local
+`patches/linux/0001-…`) removes the `regulator-w3cbw003c-wifi-nreset` node and adds:
+
+```dts
+w3cbw003c_wifi_pwrseq: wifi-pwrseq {
+	compatible = "mmc-pwrseq-simple";
+	pinctrl-names = "default";
+	pinctrl-0 = <&w3cbw003c_pins &w3cbw003c_2_pins>;
+	reset-gpios = <&gpio1 16 GPIO_ACTIVE_LOW>;	/* gpio_16: WiFi nReset */
+	post-power-on-delay-ms = <10>;
+};
+```
+
+with `mmc-pwrseq = <&w3cbw003c_wifi_pwrseq>;` in `&mmc2` instead of `vqmmc-supply`. The pins
+and the 10 ms delay move over from the regulator; the power-on line (gpio_54) stays the
+`vmmc-supply` regulator, which already has `enable-active-high`. The power sequence holds the
+module in reset until `vmmc` is on, then releases it. Our kernel has `CONFIG_PWRSEQ_SIMPLE=y`.
+Patch 1 now carries `Suggested-by: Andreas Kemnade`; patch 2 is unchanged.
+
+Tested on the board before sending: `omap_hsmmc 480b4000.mmc: allocated mmc-pwrseq`,
+`mmc1: new SDIO card`, the libertas firmware and `wlan0` with its DHCP address; iperf3
+9.26 Mbit/s Mac → board and 8.17 board → Mac; `ip link set wlan0 down`/`up` reconnects; and
+a reboot.
+
+For the wake-up interrupt, the reply pointed to 2026-12-21: wired up it never fires on the
+4-bit bus with this pre-SDIO-3.0 chip, and the 1-bit bus that makes it work costs a quarter to
+a third of the throughput, so it stays out of the series. The reply draft and the v2 cover
+letter are in `patches/upstream/v2/`. Sent with b4: on the `b4/overo-fixes` branch,
+`git reset --hard HEAD~2` (keeping b4's cover-letter commit), `git am` the v2 patches,
+`b4 prep --edit-cover` with a "Changes in v2" section, then `--auto-to-cc`, `--check`,
+`b4 send --reflect` and `b4 send` (b4 numbers it v2 by itself).
+
+An AI review bot (Sashiko) then suggested a `Fixes:` tag for patch 2:
+`Fixes: 1e633d713b64 ("ARM: dts: OMAP34xx/35xx: Add CPU OPP table")`, the 2013 commit that
+created `omap34xx.dtsi` with the 550 and 600 MHz operating points and switched
+`omap3-overo.dtsi` to include it, with no `cpu0-supply`. Checked and agreed; the tag went out
+as a reply on patch 2, where `b4 am` collects it when the series is applied. A v3, if one is
+needed, should carry it in the commit message.
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -888,7 +936,7 @@ change becomes a v2: amend the commits on the `b4/overo-fixes` branch and `b4 se
 
 ## Open items
 
-- [ ] Follow up on the upstream series (sent 2026-12-21, `patches/upstream/v1/`, [thread](https://lore.kernel.org/linux-omap/20261221-overo-fixes-v1-0-7de627965441@gmail.com/T/)): answer
+- [ ] Follow up on the upstream series (v1 sent 2026-12-21, v2 2026-12-22, `patches/upstream/`, [thread](https://lore.kernel.org/linux-omap/20261221-overo-fixes-v1-0-7de627965441@gmail.com/T/)): answer
       review on the linux-omap list, send a v2 with `b4` if asked; once merged, drop
       `patches/linux/0001` and `0002` when `configs/linux.version` moves past it.
 - [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.

@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Mon, 21 Dec 2026 15:25:32 -0700
+Subject: [PATCH v2 2/2] ARM: dts: ti: omap: overo: add the CPU supply for
+ voltage scaling
+
+The Overo device tree gives cpu@0 no cpu0-supply, so cpufreq switches
+the MPU between the operating points of omap34xx.dtsi (125 to 600 MHz)
+without changing VDD1, which stays at the 1.2 V the TWL4030 starts
+with. That is the 500 MHz operating point: 550 and 600 MHz need 1.27 V
+and 1.35 V, so under load the CPU runs below its rated voltage.
+
+Link the CPU to the TWL4030 VDD1 regulator, as other OMAP3 boards with
+a TWL4030 do (omap3-beagle, for example), so the voltages of the
+operating points are applied.
+
+Tested on a Gumstix Overo FE (OMAP3530 ES3.1) on a Tobi with
+Linux 6.18.67. VDD1_VSEL (TWL4030 0x4b, register 0xb9) read 0x30
+(1.2 V) at 600 MHz before this change; after it, it reads 0x3c
+(1.35 V) at 600 MHz and 0x36 (1.275 V) at 550 MHz, and the regulator
+summary lists cpu0 as a consumer of VDD1.
+
+Signed-off-by: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+---
+ arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+index 54b16e9..c115d20 100644
+--- a/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
++++ b/arch/arm/boot/dts/ti/omap/omap3-overo-base.dtsi
+@@ -8,6 +8,11 @@
+  */
+ 
+ / {
++	cpus {
++		cpu@0 {
++			cpu0-supply = <&vcc>;
++		};
++	};
+ 
+ 	memory@0 {
+ 		device_type = "memory";
+-- 
+2.43.0
+

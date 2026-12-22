@@ -1,0 +1,23 @@
+> so why it is a regulator in the first place? If you want to fix anything about the reset line,
+> you should use mmc-pwrseq-simple.
+
+Good point. It has been a regulator since the WiFi/BT support was added
+in 2014. v2 replaces it with an mmc-pwrseq-simple node (reset-gpios =
+<&gpio1 16 GPIO_ACTIVE_LOW>, post-power-on-delay-ms = <10>) and drops
+the vqmmc-supply of mmc2.
+
+> And while you are on it, you might check whether whether you want a
+> wakeup irq (some extended-interrupts with &omap3_pmx_core)
+
+I tried that: interrupts-extended = <&intc 86 &omap3_pmx_core 0x12e>
+(sdmmc2_dat1). The wake IRQ is registered, but with the 4-bit bus it
+never fires: the SD8686 predates SDIO 3.0 and signals its interrupt on
+DAT1 only while the clock runs, so after runtime suspend the controller
+misses it and libertas times out ("command 0x0006 timed out"). With
+bus-width = <1> it does wake and works, but iperf3 drops from about 8.5
+to 5.5-6.5 Mbit/s, so I left it out of this series. Locally I keep mmc2
+out of runtime suspend instead. Happy to send the 1-bit variant as a
+separate patch if you think it is the better default.
+
+Thanks for the review,
+Andrey
