@@ -1,14 +1,19 @@
 #!/bin/bash
-# Build U-Boot (submodule u-boot/, pinned at v2020.07, the last release with Overo support)
-# inside the Docker build environment. Results in out/u-boot/:
+# Build U-Boot (submodule u-boot/: branch overo-2027 of the fork, current U-Boot with the Overo
+# brought back on driver model, patches/u-boot/) inside the Docker build environment.
+# Results in out/u-boot/:
 #   MLO, u-boot.img   the normal pair: boot ROM loads MLO (SPL), which loads u-boot.img
-#   u-boot.bin        raw U-Boot for chainloading from another U-Boot (go 0x80800000)
+#   u-boot.bin        raw U-Boot with its device tree, for chainloading from another U-Boot
+#                     (fatload mmc 0 0x80800000 u-boot.bin; go 0x80800000)
 #   xloader/u-boot.bin  the same U-Boot linked at 0x80008000, where the 2011 X-Loader in the
 #                     board's NAND loads and starts "u-boot.bin" from the card's FAT partition.
 #                     Put it on a card as u-boot.bin and the board boots it directly, NAND untouched.
 #
 #   scripts/build-uboot.sh            # build
 #   scripts/build-uboot.sh menuconfig # any other make target, run in the same build tree
+#
+# After changing the submodule or configs/omap3_overo_defconfig, remove out/build/u-boot*:
+# an existing .config there is reused as is.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,7 +41,7 @@ docker run --rm -it -v "$REPO:/work" -w /work/u-boot "$IMAGE" bash -c "
   if [ $TARGET = all ]; then
     B=/work/out/build/u-boot-xloader
     [ -f \$B/.config ] || make -s O=\$B $DEFCONFIG
-    sed -i 's/^CONFIG_SYS_TEXT_BASE=.*/CONFIG_SYS_TEXT_BASE=0x80008000/' \$B/.config
+    sed -i 's/^CONFIG_TEXT_BASE=.*/CONFIG_TEXT_BASE=0x80008000/' \$B/.config
     make -s O=\$B olddefconfig
     make -s -j\$(nproc) O=\$B u-boot.bin
   fi

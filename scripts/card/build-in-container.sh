@@ -143,9 +143,10 @@ depmod -b "$R" "$RELEASE"
 cp "$L/config" "$R/boot/config-$RELEASE"
 
 # --- 3. Boot partition (FAT32): bootloaders, kernel, device trees, U-Boot settings ---
-# MLO + u-boot.img are for later, when the boot ROM loads them from the card (after the
-# X-Loader in NAND is erased). Today the NAND X-Loader loads u-boot.bin (linked at
-# 0x80008000), which reads uEnv.txt and boots the kernel from this partition.
+# The boot ROM tries the card before NAND, so it loads MLO (U-Boot's SPL), which loads
+# u-boot.img; U-Boot imports uEnv.txt and runs uenvcmd, which boots the kernel from this
+# partition. u-boot.bin (linked at 0x80008000) is a fallback for the 2011 X-Loader in NAND,
+# if the board ever boots from NAND with this card in.
 # Device-tree fix-ups that U-Boot applies after loading the .dtb (run fdtfixup, before bootz).
 case "${USB_OTG_MODE:-otg}" in
   host) OTG_MODE_NUM=1 ;;

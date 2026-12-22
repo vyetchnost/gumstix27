@@ -2,13 +2,13 @@
 
 A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bluetooth)
 on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
-U-Boot 2020.07, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
+U-Boot 2027.01, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
 ## Where it stands (2026-12-16)
 
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
 |---|---|---|
-| Bootloader | X-Loader 1.5.0, U-Boot 2010.09 / 2011.09 | U-Boot SPL + U-Boot 2020.07, with an Ethernet fix |
+| Bootloader | X-Loader 1.5.0, U-Boot 2010.09 / 2011.09 | U-Boot SPL + U-Boot 2027.01-rc5, Overo brought back on driver model (2020.07 before) |
 | Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + two device-tree fixes (WiFi reset, CPU voltage) |
 | Userspace | Ångström 2010.7 / 2011.03 | Debian 13 trixie armhf |
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
@@ -32,7 +32,7 @@ the SD card before NAND, so the new stack boots entirely from the card.
 | Path | What |
 |---|---|
 | `scripts/backup-overo.sh` | Back up the board (identity, every NAND partition, the 2010 rootfs as files) over SSH |
-| `scripts/build-uboot.sh` | Build U-Boot (submodule `u-boot/`, branch `overo` on v2020.07) in Docker |
+| `scripts/build-uboot.sh` | Build U-Boot (submodule `u-boot/`, branch `overo-2027` of the fork) in Docker |
 | `scripts/get-linux.sh` | Fetch the pinned kernel (`configs/linux.version`) and apply `patches/linux/` |
 | `scripts/build-linux.sh` | Build zImage, device trees and modules in Docker |
 | `scripts/build-card.sh` | Build a bootable Debian SD card image, `out/overo-trixie.img` |
@@ -48,7 +48,7 @@ The kernel source, its build tree and modules live on a separate **case-sensitiv
 ## Rebuilding everything
 
 ```sh
-scripts/build-uboot.sh       # out/u-boot/MLO, u-boot.img
+scripts/build-uboot.sh       # out/u-boot/MLO, u-boot.img (rm -rf out/build/u-boot* after a submodule change)
 scripts/get-linux.sh         # once, or after changing LINUX_TAG or patches
 scripts/build-linux.sh       # out/linux/boot/zImage, *.dtb, modules.tar.gz
 scripts/build-card.sh        # out/overo-trixie.img (Debian base cached in out/cache/)
@@ -881,6 +881,56 @@ created `omap34xx.dtsi` with the 550 and 600 MHz operating points and switched
 as a reply on patch 2, where `b4 am` collects it when the series is applied. A v3, if one is
 needed, should carry it in the commit message.
 
+### 2026-12-22: U-Boot 2027.01, the Overo on driver model
+
+U-Boot dropped the Overo in v2020.10 (commit ed3294d6d1f9) because it missed the driver-model
+deadlines, which is why we started on v2020.07. Current master (v2027.01-rc5) still has a
+leftover `TARGET_OMAP3_OVERO` Kconfig entry but no board code or defconfig. Its surviving OMAP3
+boards show the way: the **OMAP3 EVM** (OMAP35x, TWL4030, the same SMSC LAN92xx Ethernet) and
+the **IGEP00x0** (the same file layout as the old Overo code). Both use device trees from
+Linux (`CONFIG_OF_UPSTREAM`, `dts/upstream/`), which already has `ti/omap/omap3-overo-tobi`.
+
+The port, [`patches/u-boot/0001-…`](../patches/u-boot/0001-arm-omap3-add-the-Gumstix-Overo-back-on-driver-model.patch),
+on branch `overo-2027` of the fork (the old `overo` branch stays as the v2020.07 fallback):
+
+- **`board/gumstix/overo/`**, from the old `board/overo/`, with only what is board specific:
+  pin muxing; the PoP memory timings by board revision (GPIOs 112, 113, 115) in SPL; TWL4030
+  power and LEDs; the SDIO2 level-shifter detection; and the expansion board EEPROM (I2C3,
+  0x51), now read with driver-model I2C, the board list a table instead of a long `switch`.
+  It sets `expansionname`, `defaultdisplay`, `boardname` and a default
+  `fdtfile=omap3-overo[-storm]-<board>.dtb`, and for boards with a LAN9221 sets up its GPMC
+  chip select (CS5, 0x2C000000) and pulses its reset (GPIO 64).
+- **`arch/arm/dts/omap3-overo-tobi-u-boot.dtsi`**: `stdout-path = &uart3`, and the LAN9221 as
+  a plain `ethernet@2c000000` node for the DM `smc911x` driver. Linux describes it under the
+  GPMC, which U-Boot doesn't probe on OMAP3; the OMAP3 EVM does the same.
+- **`include/configs/omap3_overo.h`**: modelled on the EVM's, with `env/ti/mmc.h`, whose
+  `envboot` imports `uEnv.txt` and runs `uenvcmd`, as our cards expect. Default load
+  addresses come from the common TI settings (`loadaddr=0x82000000`, `fdtaddr=0x88000000`).
+- **`configs/omap3_overo_defconfig`**: DM serial, GPIO, I2C, MMC and Ethernet, SPL with OF
+  control loading `u-boot.img` from FAT, environment in `uboot.env` on the FAT partition
+  (not NAND). NAND and USB are left out for now (`# CONFIG_SPL_NAND_SUPPORT is not set`).
+
+Built with GCC 13: `MLO` 58 KB (the SPL limit is 60 KB, `0xec00`), `u-boot.bin` 530 KB. The
+old Ethernet patch for v2020.07 isn't needed: the DM driver path works.
+
+Tested in three steps, NAND untouched:
+
+1. **Chainloaded** from the old U-Boot (`dcache off; mmc rescan; fatload mmc 0 0x80800000
+   u2027.bin; go 0x80800000`): "Board revision: 1", "Recognized Tobi expansion board", the SD
+   card in high-speed mode (48 MHz, 4-bit), the TWL4030 (`0x4a`, `0x4b`) on I2C bus 0, the
+   EEPROM (`0x51`) and the HDMI DDC (`0x37`, `0x3a`, `0x50`) on bus 2, `expansionname=tobi`,
+   `fdtfile=omap3-overo-tobi.dtb`, `ping 192.168.2.2` alive, and `boot` loaded `uEnv.txt`,
+   ran `uenvcmd` and started 6.18.67.
+2. **`MLO` and `u-boot.img` on a spare card**, built in the workspace: booted by themselves.
+3. **The same from `scripts/build-uboot.sh`** in Docker, from the fork's branch: booted.
+
+Linux sees RAM up to `0x9fdfffff`, 2 MB short of 512 MB, with the old U-Boot as well as the
+new one, so it isn't caused by the port.
+
+The Docker image gained `python3-setuptools`, `libgnutls28-dev` and `uuid-dev` for current
+U-Boot's host tools. `scripts/build-uboot.sh` reuses an existing `out/build/u-boot*/.config`,
+so remove those directories after switching branches.
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -921,6 +971,8 @@ needed, should carry it in the commit message.
 - [x] Wireless regulatory database: use Debian's upstream-signed copy; country from `WIFI_COUNTRY`.
 - [x] Bluetooth attaches first time at boot (waits until 70 s after power-on; retry kept).
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
+- [x] U-Boot 2027.01-rc5 with the Overo on driver model: chainloaded, then MLO + u-boot.img from
+      the card, Debian boots (2026-12-22).
 - [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.
 - [x] SDIO DAT1 wake-up for the WiFi's SD controller: works only on a 1-bit bus, too slow;
       kept the udev rule (see 2026-12-21).
@@ -939,7 +991,13 @@ needed, should carry it in the commit message.
 - [ ] Follow up on the upstream series (v1 sent 2026-12-21, v2 2026-12-22, `patches/upstream/`, [thread](https://lore.kernel.org/linux-omap/20261221-overo-fixes-v1-0-7de627965441@gmail.com/T/)): answer
       review on the linux-omap list, send a v2 with `b4` if asked; once merged, drop
       `patches/linux/0001` and `0002` when `configs/linux.version` moves past it.
-- [ ] U-Boot: port Overo to current U-Boot (driver model), using a surviving OMAP3 board as a guide.
+- [ ] U-Boot: move `overo-2027` from v2027.01-rc5 to the v2027.01 tag when it is released.
+- [ ] U-Boot: NAND (read at least) and USB (EHCI on the HOST port) on the new port.
+- [ ] U-Boot: Overo Storm (DM37xx) and the other expansion boards: an `-u-boot.dtsi` for each
+      device tree, or a FIT with several; today one build for the OMAP3530 on a Tobi.
+- [ ] U-Boot: send the Overo port upstream (with `Signed-off-by`, after NAND/USB if wanted).
+- [ ] Possible: drop the `xloader/u-boot.bin` variant (only for the 2011 X-Loader in NAND,
+      which the boot ROM never reaches while a card has `MLO`).
 - [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
 - [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in
       `eth_stop()` when the function is removed with the interface up; 2026-12-20).
