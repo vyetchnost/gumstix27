@@ -1,0 +1,41 @@
+From 760897be3c03f7bd5bb21765c8bb8e58374e809d Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Wed, 23 Dec 2026 08:46:47 -0700
+Subject: [PATCH 1/2] omap: add the SGX530 rev 121 (OMAP34xx/35xx) timing
+ settings
+
+The 1.17.4948957/mesa/k6.1 branch keeps the ti343x_linux build target
+(SGXCORE 530, SGX_CORE_REV 121), but sysconfig.h has no block for it, so
+sysutils_linux.c fails on SYS_SGX_CLOCK_SPEED and the timer frequencies.
+Add one, with the AM335x timer values and the 110 MHz SGX clock of the
+OMAP35xx (CORE_CLK / 3), which the device tree has to select.
+---
+ services4/system/omap/sysconfig.h | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/services4/system/omap/sysconfig.h b/services4/system/omap/sysconfig.h
+index a9a8401..72aa2c4 100644
+--- a/services4/system/omap/sysconfig.h
++++ b/services4/system/omap/sysconfig.h
+@@ -66,6 +66,18 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ #define SYS_OMAP_GPTIMER_REGS_SYS_PHYS_BASE	0x4804A03C
+ #define SYS_OMAP_GPTIMER_TSICR_SYS_PHYS_BASE	0x4804A054
+ 
++#elif (SGXCORE == 530) && (SGX_CORE_REV == 121) // OMAP34xx, OMAP35xx
++
++/* Information not coming from DT files */
++#define SYS_SGX_PDS_TIMER_FREQ		(1000)	// 1ms (1000hz)
++#define SYS_SGX_HWRECOVERY_TIMEOUT_FREQ	(50)	// 20ms (50hz)
++/*
++ * sgx_fck: CORE_CLK (332 MHz) / 3, the OMAP35xx's rated SGX clock with the core at
++ * OPP3. The device tree has to select it (assigned-clock-parents = <&core_d3_ck>):
++ * Linux otherwise leaves CORE_CLK / 6, 55333333.
++ */
++#define SYS_SGX_CLOCK_SPEED		110666666
++
+ #elif (SGXCORE == 544) && (SGX_CORE_REV == 116) // AM57xx, DRA7x
+ 
+ /* Information not coming from DT files */
+-- 
+2.43.0
+

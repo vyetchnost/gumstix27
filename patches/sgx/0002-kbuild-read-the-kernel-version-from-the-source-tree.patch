@@ -1,0 +1,44 @@
+From 34fec25d7d2420103aba2811e2331f0472387c6b Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Wed, 23 Dec 2026 08:46:47 -0700
+Subject: [PATCH 2/2] kbuild: read the kernel version from the source tree of
+ an O= build
+
+With the kernel built out of tree (make O=...), KERNELDIR is the build
+directory, whose Makefile is a stub without the VERSION, PATCHLEVEL and
+SUBLEVEL lines, so kernel_version.mk finds no version. Read them from
+KERNELDIR/source/Makefile when that link exists.
+---
+ eurasiacon/build/linux2/kernel_version.mk | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/eurasiacon/build/linux2/kernel_version.mk b/eurasiacon/build/linux2/kernel_version.mk
+index 6772941..b097aca 100644
+--- a/eurasiacon/build/linux2/kernel_version.mk
++++ b/eurasiacon/build/linux2/kernel_version.mk
+@@ -40,14 +40,18 @@
+ 
+ $(if $(KERNELDIR),,$(error KERNELDIR must be set to obtain a version))
+ 
++# A kernel built out of tree (make O=...) has only a stub Makefile in KERNELDIR, without
++# the version lines; its "source" link points at the source tree, which has them.
++KERNEL_TOP_MAKEFILE := $(firstword $(wildcard $(KERNELDIR)/source/Makefile) $(KERNELDIR)/Makefile)
++
+ override KERNEL_VERSION := \
+- $(shell grep "^VERSION = " $(KERNELDIR)/Makefile | cut -f3 -d' ')
++ $(shell grep "^VERSION = " $(KERNEL_TOP_MAKEFILE) | cut -f3 -d' ')
+ override KERNEL_PATCHLEVEL := \
+- $(shell grep "^PATCHLEVEL = " $(KERNELDIR)/Makefile | cut -f3 -d' ')
++ $(shell grep "^PATCHLEVEL = " $(KERNEL_TOP_MAKEFILE) | cut -f3 -d' ')
+ override KERNEL_SUBLEVEL := \
+- $(shell grep "^SUBLEVEL = " $(KERNELDIR)/Makefile | cut -f3 -d' ')
++ $(shell grep "^SUBLEVEL = " $(KERNEL_TOP_MAKEFILE) | cut -f3 -d' ')
+ override KERNEL_EXTRAVERSION := \
+- $(shell grep "^EXTRAVERSION = " $(KERNELDIR)/Makefile | cut -f3 -d' ')
++ $(shell grep "^EXTRAVERSION = " $(KERNEL_TOP_MAKEFILE) | cut -f3 -d' ')
+ 
+ # Break the kernel version up into a space separated list
+ kernel_version_as_list := $(KERNEL_VERSION) \
+-- 
+2.43.0
+

@@ -1,0 +1,28 @@
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Subject: [PATCH] ARM: dts: ti: omap: overo: run the SGX530 at 110 MHz
+
+Linux leaves the OMAP35xx GPU clock (sgx_fck) at CORE_CLK / 6, 55 MHz.
+Select CORE_CLK / 3, 110 MHz, the rated SGX clock with the core at OPP3.
+With the PowerVR driver (TI DDK 1.17), kmscube at 1280x720 goes from 28
+to 50 frames per second.
+
+The parent is set on the composite sgx_fck: its mux part, sgx_mux_fck, is
+not registered as a clock on its own, and pointing assigned-clocks at it
+leaves the target module waiting in deferred probe.
+---
+diff --git a/arch/arm/boot/dts/ti/omap/omap3-overo.dtsi b/arch/arm/boot/dts/ti/omap/omap3-overo.dtsi
+--- a/arch/arm/boot/dts/ti/omap/omap3-overo.dtsi
++++ b/arch/arm/boot/dts/ti/omap/omap3-overo.dtsi
+@@ -29,3 +29,12 @@
+ 		>;
+ 	};
+ };
++
++/*
++ * The SGX530 at 110 MHz (CORE_CLK / 3), the OMAP35xx's rated GPU clock with the core at
++ * OPP3 (L3 166 MHz). Without this the clock stays at CORE_CLK / 6, 55 MHz.
++ */
++&sgx_module {
++	assigned-clocks = <&sgx_fck>;
++	assigned-clock-parents = <&core_d3_ck>;
++};

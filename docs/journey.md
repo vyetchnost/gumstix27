@@ -4,12 +4,12 @@ A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bl
 on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
 U-Boot 2027.01, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
-## Where it stands (2026-12-16)
+## Where it stands (2026-12-23)
 
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
 |---|---|---|
 | Bootloader | X-Loader 1.5.0, U-Boot 2010.09 / 2011.09 | U-Boot SPL + U-Boot 2027.01-rc5, Overo brought back on driver model (2020.07 before) |
-| Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + two device-tree fixes (WiFi reset, CPU voltage) |
+| Kernel | 2.6.34 (NAND), 3.0 (2012 SD release) | 6.18.67 LTS, `omap2plus_defconfig` + voluntary preemption and three device-tree fixes (WiFi reset, CPU voltage, GPU clock) |
 | Userspace | Ångström 2010.7 / 2011.03 | Debian 13 trixie armhf |
 | Serial console | ttyS2 / ttyO2 | ttyS2, automatic root login |
 | Ethernet (SMSC LAN9221) | ✓ | ✓ static 192.168.2.3/24 + DHCP, on a Pi-only link |
@@ -19,6 +19,7 @@ U-Boot 2027.01, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Sil
 | Display (DVI via TFP410 on the HDMI connector) | GPE desktop in 2010 | ✓ console on an HDMI monitor (plain HDMI cable), 1280×720@60 |
 | USB HOST port (EHCI + ULPI PHY) | — | ✓ high-speed devices only; keyboard/mouse work through a USB 2.0 hub |
 | USB OTG port (MUSB + TWL4030) | ✓ host-only (2.6.34) | ✓ USB network gadget with NAT (`USB_OTG_MODE=peripheral`, default) or host-only; OTG role switching broken |
+| GPU (PowerVR SGX530 rev 121) | — | ✓ OpenGL ES 2.0 through Mesa (EGL, GBM) on TI's closed DDK 1.17 userspace, 110 MHz; kmscube 50 fps at 720p |
 
 **Network**: the Tobi's Ethernet is a point-to-point link to the Raspberry Pi 4 only
 (board `192.168.2.3`, Pi `192.168.2.2`; `ETH_ADDRESS` in `configs/card.conf`). Everything else,
@@ -35,11 +36,12 @@ the SD card before NAND, so the new stack boots entirely from the card.
 | `scripts/build-uboot.sh` | Build U-Boot (submodule `u-boot/`, branch `overo-2027` of the fork) in Docker |
 | `scripts/get-linux.sh` | Fetch the pinned kernel (`configs/linux.version`) and apply `patches/linux/` |
 | `scripts/build-linux.sh` | Build zImage, device trees and modules in Docker |
+| `scripts/build-sgx.sh` | Build the GPU stack (TI's SGX kernel module and userspace, TI's Mesa, kmscube; `configs/sgx.version`) |
 | `scripts/build-card.sh` | Build a bootable Debian SD card image, `out/overo-trixie.img` |
 | `scripts/mksdimg.sh` | Make an SD card image from the 2012 stock Ångström release |
 | `configs/` | Kernel config fragment, card settings, files added to the root filesystem |
 | `patches/` | Our U-Boot and Linux patches |
-| `docker/` | Build environments (Ubuntu 24.04 + GCC 13 cross toolchain; Debian trixie for the rootfs) |
+| `docker/` | Build environments (Ubuntu 24.04 + GCC 13 cross toolchain; Debian trixie for the rootfs and for Mesa) |
 
 The kernel source, its build tree and modules live on a separate **case-sensitive APFS volume**
 (`/Volumes/gumstix-linux`): the kernel has files and modules whose names differ only in case
@@ -51,6 +53,7 @@ The kernel source, its build tree and modules live on a separate **case-sensitiv
 scripts/build-uboot.sh       # out/u-boot/MLO, u-boot.img (rm -rf out/build/u-boot* after a submodule change)
 scripts/get-linux.sh         # once, or after changing LINUX_TAG or patches
 scripts/build-linux.sh       # out/linux/boot/zImage, *.dtb, modules.tar.gz
+scripts/build-sgx.sh         # out/sgx/: GPU module and userspace (after build-linux.sh; SGX=yes)
 scripts/build-card.sh        # out/overo-trixie.img (Debian base cached in out/cache/)
 
 diskutil list                                  # find the card: check the size!
@@ -149,6 +152,12 @@ into a computer: it shows up there as a wired network interface ("Overo network"
 gets an address by DHCP (10.55.0.11 and up) and reaches the network through the board's
 WiFi or Ethernet. Set that interface to DHCP on the computer. The board is `10.55.0.1` on its
 side (`ssh root@10.55.0.1`).
+
+**GPU.** Nothing to do: with `SGX=yes` (the default) `overo-sgx.service` loads the GPU
+driver and starts the GPU at boot (`systemctl status overo-sgx`; `cat /proc/pvr/version`).
+Test on the HDMI monitor from SSH: `kmscube -D /dev/dri/by-path/platform-omapdrm.0-card -v 1280x720`
+(Ctrl-C to stop). The display (`omapdrm`) and the GPU (`pvrsrvkm`) are separate DRM devices,
+`card0` and `card1` in whichever order they load, so name the display by path.
 
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
@@ -979,6 +988,77 @@ the hub's transaction translator) and the Kingston stick (480 Mb/s); `ls usb 0:1
 backup stick's ext4 partition; after `setenv stdin serial,usbkbd`, typing on the USB keyboard
 works alongside the serial console.
 
+### 2026-12-23: The SGX530 GPU, OpenGL ES on the HDMI display
+
+The last part of the chip we hadn't touched: the PowerVR SGX530 (rev 121 on the OMAP3530;
+OpenGL ES 2.0). Mainline has no driver for it: Imagination's open driver (`drm/imagination`,
+Mesa's Vulkan driver, OpenGL through Zink) covers Rogue and newer, and they expect SGX to need
+a driver of its own. 6.18 does describe the GPU (`gpu@0`, `"ti,omap3430-gpu",
+"img,powervr-sgx530"`, under `target-module@50000000`), with no driver to bind to it. We went
+for the closed route first.
+
+**The stack.** TI still maintains a matching set for its SGX parts, and both halves keep an
+OMAP3530 target (`ti343x_linux`) although TI's Yocto recipes no longer list the OMAP3:
+
+| Layer | What | Pinned (`configs/sgx.version`) |
+|---|---|---|
+| Kernel module | TI's DDK 1.17.4948957 kernel side, `pvrsrvkm.ko` (GPL/MIT) | `omap5-sgx-ddk-linux`, `1.17.4948957/mesa/k6.1`, `cfcc733` (2026-09, kernels 6.13+) |
+| Closed userspace | `pvrsrvctl`, `libsrv_um`, `libGLESv2_PVR_MESA`, shader compiler (`libglslcompiler`, `libusc`), `libpvr_dri_support`; armhf, glibc 2.34+ | `omap5-sgx-ddk-um-linux`, `1.17.4948957/mesa/glibc-2.35`, `84a396a` (2024-10) |
+| Mesa | TI's fork with the `sgx` Gallium driver: libEGL, libgbm, GLES 1/2 | `StaticRocket/mesa`, `powervr/24.0.1` |
+| Test | kmscube (DRM/KMS + GBM) | `mesa/kmscube` |
+
+The display controller (`omapdrm`) and the GPU (`pvrsrvkm`) are separate DRM devices. A
+program opens the display; Mesa loads the driver named after it, `omapdrm_dri.so` (the SGX
+driver), which renders through the GPU's device; finished frames go to the display as shared
+buffers (dma-buf). `pvrsrvctl --start` loads the GPU's firmware (the microkernel) and checks
+that userspace and module are one build: `PVR_K: UM DDK-(4948957) and KM DDK-(4948957) match.`
+
+What it took, in order:
+
+- **Voluntary preemption.** The module refuses to build otherwise (`A preemptible Linux kernel is
+  required when using workqueues`); `omap2plus_defconfig` has `PREEMPT_NONE`.
+  `configs/linux-overo.config` now sets `CONFIG_PREEMPT_VOLUNTARY=y`.
+- **[`patches/sgx/0001`](../patches/sgx/0001-omap-add-the-SGX530-rev-121-timing-settings.patch).**
+  TI's branch keeps the `ti343x_linux` target but lost its timing block in `sysconfig.h`
+  (`SYS_SGX_CLOCK_SPEED` undeclared); added with the AM335x timer values.
+  [`0002`](../patches/sgx/0002-kbuild-read-the-kernel-version-from-the-source-tree.patch) lets
+  the build read the kernel version from an `O=` build tree.
+- **The library interface.** With the head of TI's userspace branch, EGL failed:
+  `undefined symbol: PVRDRIRegisterVersionedCallbacksV0`. On 2026-11-12 TI merged the SGX and
+  Rogue DRI layers ("unify sgx and rogue dri layers"), and `libpvr_dri_support` now exports only
+  `…V2`, which the `sgx` driver in their Mesa doesn't call. The release before it, `84a396a`
+  (also what TI's Yocto layer pins), exports V0 and works.
+- **Device numbers.** `card0` and `card1` swap with load order: kmscube on the GPU's device
+  says "does not look like a modeset device". Name the display by path
+  (`/dev/dri/by-path/…omapdrm…`).
+- **Contiguous memory.** At the monitor's 1080p, kmscube failed in `cma_alloc` (2025 pages,
+  a 7.9 MB frame; ~4 MB of the default 16 MB free). `cma=96M` in `optargs` (now in
+  `OPTARGS`): reserved at `0x99800000`, out of 512 MB.
+- **The GPU clock.** Linux leaves `sgx_fck` at CORE_CLK / 6 = 55.33 MHz
+  (`/sys/kernel/debug/clk/sgx_fck/clk_rate`); the OMAP35xx is rated for CORE_CLK / 3 =
+  110.67 MHz with the core at OPP3 (L3 166 MHz). The first try,
+  `assigned-clocks = <&sgx_mux_fck>`, left the target module in deferred probe for good:
+  `sgx_mux_fck` is part of the composite `sgx_fck` and never registered as a clock of its own.
+  On `sgx_fck` it works:
+  [`patches/linux/0003`](../patches/linux/0003-ARM-dts-ti-omap-overo-run-the-SGX530-at-110-MHz.patch)
+  (`assigned-clock-parents = <&core_d3_ck>` on `&sgx_module`, for all OMAP35xx Overos). The
+  driver's `SYS_SGX_CLOCK_SPEED` (timer and hang-recovery timing) is set to match.
+
+Result: `GL_RENDERER` "PowerVR SGX 530", `GL_VERSION` "OpenGL ES 2.0 build 1.17@4948957".
+
+| kmscube | 55 MHz | 110 MHz |
+|---|---|---|
+| 1280×720 | 28 fps | 50 fps |
+| 1920×1080 | — | 19 fps |
+
+Doubling the clock nearly doubled 720p, so the GPU is the limit. 1080p has 2.25 times the
+pixels (50 / 2.25 ≈ 22): the SGX530 is fill-rate bound, and 720p is the comfortable size.
+
+`scripts/build-sgx.sh` builds it all (the module in the kernel's build image, against
+`$LINUX_WORK/build`; userspace in `docker/sgx.Dockerfile`, Debian trixie cross-building for
+armhf) into `out/sgx/`. With `SGX=yes` the card build installs it under `/usr/local` and
+enables `overo-sgx.service` (`modprobe pvrsrvkm`, `pvrsrvctl --start --no-module`).
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -1022,6 +1102,8 @@ works alongside the serial console.
 - [x] Bluetooth speaker: a Mac plays to the Tobi's audio out (`CONFIG_USER_NS`, `bluealsa-aplay`).
 - [x] U-Boot 2027.01-rc5 with the Overo on driver model: chainloaded, then MLO + u-boot.img from
       the card, Debian boots (2026-12-22).
+- [x] GPU: PowerVR SGX530 with TI's DDK 1.17 and TI's Mesa, OpenGL ES 2.0 on the HDMI
+      display; 110 MHz, kmscube 50 fps at 720p (2026-12-23).
 - [x] U-Boot 2027: 512 MiB detected, NAND reads match the backup, USB host with storage and
       keyboard (2026-12-22).
 - [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.
@@ -1052,7 +1134,11 @@ works alongside the serial console.
       uses software Hamming ECC; Linux 6.18 uses BCH8).
 - [ ] Possible: drop the `xloader/u-boot.bin` variant (only for the 2011 X-Loader in NAND,
       which the boot ROM never reaches while a card has `MLO`).
-- [ ] SGX530: read the GPU's core revision register as a first data point for the open SGX driver work.
+- [ ] SGX530: glmark2-es2-drm for a broader benchmark; the GPU under load with the CPU
+      temperature watched; whether TI's Mesa catches up with the V2 userspace (`configs/sgx.version`).
+- [ ] SGX530, open route: the kernel side is readable source already; the closed part is the
+      userspace (GLES, shader compiler). Survey Maemo Leste's and openpvrsgx's work on the
+      same core (N900: SGX530 rev 121) before deciding anything.
 - [ ] Report the `u_ether` oops upstream (`DBG()` through a NULL `dev->gadget` in
       `eth_stop()` when the function is removed with the interface up; 2026-12-20).
 - [ ] Possible: cap the CPU at 550 MHz if the board ever runs hot (see *CPU voltage*: on an

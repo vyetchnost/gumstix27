@@ -1,0 +1,28 @@
+# The PowerVR SGX530 GPU stack (read by scripts/build-sgx.sh). Each part is pinned to a commit;
+# the branch is where that commit is fetched from. These four were tested together on the board
+# (docs/journey.md, 2026-12-23).
+
+# TI's SGX kernel driver (DDK 1.17.4948957, GPL/MIT), the branch for Mesa-based userspace,
+# updated for kernels 6.13 and up. Built as pvrsrvkm.ko for ti343x_linux (SGX530 rev 121),
+# with patches/sgx/*.patch.
+SGX_KM_REPO=https://git.ti.com/git/graphics/omap5-sgx-ddk-linux.git
+SGX_KM_BRANCH=1.17.4948957/mesa/k6.1
+SGX_KM_REV=cfcc733d3d59f3287574fd4909e2cd4cd9346f3f
+
+# TI's closed userspace libraries and pvrsrvctl (same DDK, prebuilt for armhf, glibc 2.34+).
+# Not the branch head: on 2026-11-12 TI switched libpvr_dri_support to the Rogue interface
+# (PVRDRIRegisterVersionedCallbacksV2), which the Mesa below does not speak; 84a396a (2024-10,
+# also what TI's Yocto layer uses) has the V0 interface it expects.
+SGX_UM_REPO=https://git.ti.com/git/graphics/omap5-sgx-ddk-um-linux.git
+SGX_UM_BRANCH=1.17.4948957/mesa/glibc-2.35
+SGX_UM_REV=84a396a4fb379f10931421e489ac8a199d6a9f2c
+
+# TI's Mesa with the "sgx" Gallium driver (EGL, GBM, GLES 1/2 on top of the closed libraries).
+MESA_REPO=https://gitlab.freedesktop.org/StaticRocket/mesa.git
+MESA_BRANCH=powervr/24.0.1
+MESA_REV=7c82c1eebc67f5a62a347a84d42fe795cf7f523b
+
+# kmscube, the test program (spinning cube on the display through DRM/KMS and GBM).
+KMSCUBE_REPO=https://gitlab.freedesktop.org/mesa/kmscube.git
+KMSCUBE_BRANCH=master
+KMSCUBE_REV=f60e50e887d3c49e91ac9b06d8199b36152632fa

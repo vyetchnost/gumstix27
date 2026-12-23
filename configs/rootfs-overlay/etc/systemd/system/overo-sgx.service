@@ -1,0 +1,16 @@
+# The PowerVR SGX530 GPU (scripts/build-sgx.sh): load TI's kernel module, then start the GPU
+# with pvrsrvctl, which loads its firmware (the microkernel) and checks that the closed
+# userspace and the module are the same build. Enabled by the card build when SGX=yes.
+[Unit]
+Description=PowerVR SGX530 GPU
+After=systemd-modules-load.service
+ConditionPathExists=/usr/local/bin/pvrsrvctl
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/modprobe pvrsrvkm
+ExecStart=/usr/local/bin/pvrsrvctl --start --no-module
+
+[Install]
+WantedBy=multi-user.target

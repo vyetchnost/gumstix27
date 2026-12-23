@@ -139,6 +139,20 @@ fi
 
 # Kernel modules: the tarball holds lib/modules/<release>; Debian's /lib is a link to usr/lib.
 tar -xzf "$L/modules.tar.gz" -C "$R/usr"
+# The PowerVR SGX GPU (scripts/build-sgx.sh): TI's kernel module, its closed userspace and
+# Mesa under /usr/local, and overo-sgx.service, which loads the module and starts the GPU.
+if [ "${SGX:-no}" = yes ]; then
+  for f in "$OUT/sgx/pvrsrvkm.ko" "$OUT/sgx/sgx-userspace.tar.gz"; do
+    [ -f "$f" ] || { echo "Missing $f: run scripts/build-sgx.sh (or set SGX=no in configs/card.conf)" >&2; exit 1; }
+  done
+  KM_RELEASE=$(modinfo -F vermagic "$OUT/sgx/pvrsrvkm.ko" | cut -d' ' -f1)
+  [ "$KM_RELEASE" = "$RELEASE" ] || { echo "out/sgx/pvrsrvkm.ko is for kernel $KM_RELEASE, not $RELEASE: run scripts/build-sgx.sh" >&2; exit 1; }
+  install -D -o root -g root -m 0644 "$OUT/sgx/pvrsrvkm.ko" "$R/usr/lib/modules/$RELEASE/extra/pvrsrvkm.ko"
+  tar -xzf "$OUT/sgx/sgx-userspace.tar.gz" -C "$R" --no-overwrite-dir
+  chroot "$R" ldconfig
+  ln -sf /etc/systemd/system/overo-sgx.service "$R/etc/systemd/system/multi-user.target.wants/"
+  echo "   SGX: pvrsrvkm, userspace in /usr/local, overo-sgx.service enabled"
+fi
 depmod -b "$R" "$RELEASE"
 cp "$L/config" "$R/boot/config-$RELEASE"
 
