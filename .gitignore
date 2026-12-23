@@ -29,6 +29,8 @@
 *.dll
 *.so
 *.so.*
+# ...but *.so.* also matches /etc/ld.so.conf.d in the root filesystem overlay: keep it.
+!configs/**/ld.so.conf.d/
 *.dylib
 
 # Executables

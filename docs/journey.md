@@ -37,6 +37,7 @@ the SD card before NAND, so the new stack boots entirely from the card.
 | `scripts/get-linux.sh` | Fetch the pinned kernel (`configs/linux.version`) and apply `patches/linux/` |
 | `scripts/build-linux.sh` | Build zImage, device trees and modules in Docker |
 | `scripts/build-sgx.sh` | Build the GPU stack (TI's SGX kernel module and userspace, TI's Mesa, kmscube; `configs/sgx.version`) |
+| `scripts/build-q3.sh` | Build Quake 3 (ioquake3 + gl4es on the GPU; `configs/q3.version`); game data not included |
 | `scripts/build-card.sh` | Build a bootable Debian SD card image, `out/overo-trixie.img` |
 | `scripts/update-card.sh` | Update a running card over SSH from `out/` (kernel, and the GPU stack if built) |
 | `scripts/mksdimg.sh` | Make an SD card image from the 2012 stock Ångström release |
@@ -55,6 +56,7 @@ scripts/build-uboot.sh       # out/u-boot/MLO, u-boot.img (rm -rf out/build/u-bo
 scripts/get-linux.sh         # once, or after changing LINUX_TAG or patches
 scripts/build-linux.sh       # out/linux/boot/zImage, *.dtb, modules.tar.gz
 scripts/build-sgx.sh         # out/sgx/: GPU module and userspace (after build-linux.sh; SGX=yes)
+scripts/build-q3.sh          # out/q3/: Quake 3 for /opt/ioquake3 (Q3=yes)
 scripts/build-card.sh        # out/overo-trixie.img (Debian base cached in out/cache/)
 
 # or, to update the card that's in the board instead of writing a new one:
@@ -162,6 +164,13 @@ driver and starts the GPU at boot (`systemctl status overo-sgx`; `cat /proc/pvr/
 Test on the HDMI monitor from SSH: `kmscube -D /dev/dri/by-path/platform-omapdrm.0-card -v 1280x720`
 (Ctrl-C to stop). The display (`omapdrm`) and the GPU (`pvrsrvkm`) are separate DRM devices,
 `card0` and `card1` in whichever order they load, so name the display by path.
+
+**Quake 3.** With `Q3=yes` the engine is in `/opt/ioquake3`; the game data isn't in the repo.
+Copy `pak0.pk3` (from the CD's `baseq3/`) and `pak1.pk3`–`pak8.pk3` (the 1.32 point release,
+from [ioquake3.org's patch data](https://ioquake3.org/?p=42) after agreeing to id's EULA) to
+`/root/.q3a/baseq3/`, plug a keyboard and mouse into the HOST port hub, and run
+`/opt/ioquake3/q3` from SSH. Console commands start with `/` (`/cg_drawFPS 1`); without it
+they're chat. Benchmark: `/opt/ioquake3/q3 +set timedemo 1 +demo four`.
 
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
@@ -1063,6 +1072,50 @@ pixels (50 / 2.25 ≈ 22): the SGX530 is fill-rate bound, and 720p is the comfor
 armhf) into `out/sgx/`. With `SGX=yes` the card build installs it under `/usr/local` and
 enables `overo-sgx.service` (`modprobe pvrsrvkm`, `pvrsrvctl --start --no-module`).
 
+### 2026-12-23: Quake 3
+
+To celebrate the GPU: Quake III Arena, from the Loki CD's `pak0.pk3` plus the 1.32 point
+release's `pak1`–`pak8` (the CD only ever had `pak0`; no installer or CD key needed for local
+play). The engine is current ioquake3, cross-built for armhf against trixie's SDL2, whose
+KMS/DRM driver draws straight to the HDMI output through our Mesa's GBM and EGL; keyboard and
+mouse come from the HOST port hub.
+
+- **The OpenGL2 renderer on OpenGL ES 2.0** (`cl_renderer opengl2`, `r_preferOpenGLES 1`, in
+  ioquake3 since 2024) started: `GL_RENDERER: PowerVR SGX 530`. But it compiled 114 GLSL
+  programs in 129 s at startup and then ran at about **1 fps**: far too heavy for the SGX530.
+- **The original renderer through gl4es** is what OMAP3 handhelds (OpenPandora) used: `opengl1`,
+  with gl4es translating its OpenGL 1.5 into OpenGL ES 2.0. That renderer only asks for a
+  desktop OpenGL 1.1 context, which our EGL can't create (`EGL_BAD_PARAMETER` in `eglBindAPI`).
+  [`patches/ioq3/0001`](../patches/ioq3/0001-sdl-OpenGL-ES-2.0-context-for-the-fixed-function-renderer.patch)
+  makes it ask for an OpenGL ES 2.0 context first with `r_preferOpenGLES 1`, and the launcher
+  sets `SDL_VIDEO_GL_DRIVER` to gl4es's `libGL.so.1`: with EGL 1.4, SDL looks functions up in
+  that library before asking EGL, so the renderer gets gl4es's OpenGL on SDL's ES context.
+  Startup takes seconds, and it's playable.
+- **Sound.** SDL's ALSA output underran constantly, at any resolution, with a bigger buffer
+  (`s_sdlDevSamples 2048`) and with a frame cap. OpenAL Soft (`libopenal1`, which ioquake3
+  prefers when present) with 4 × 1024 frames at 22 kHz plays cleanly
+  (`configs/q3/alsoft.conf`, through `ALSOFT_CONF`).
+
+`timedemo` on demo `four` (1260 frames; sound off, one change at a time):
+
+| Setting | fps | Frame time min / avg / max (ms) |
+|---|---|---|
+| 800×600 | 15.8 | 31 / 63.5 / 136 |
+| 800×600, `r_picmip 2` | 17.0 | 32 / 58.8 / 132 |
+| 800×600, no dynamic lights or marks | 19.1 | 27 / 52.5 / 120 |
+| 640×480 | 24.6 | 24 / 40.7 / 87 |
+| 640×480 and all of the above | 24.6 | 26 / 40.6 / 88 |
+
+At 800×600 the GPU's fill rate limits it; at 640×480 lighter textures and fewer effects gain
+nothing, so there the CPU (game code, gl4es, the driver) is the limit and the full settings
+are free. The launcher (`configs/q3/q3`) defaults to 640×480. `timedemo` is cheat-protected,
+so it is set on the command line, before a map loads.
+
+`scripts/build-q3.sh` builds it (ioquake3 and gl4es pinned in `configs/q3.version`, in the
+trixie cross-build image) into `out/q3/`; `Q3=yes` puts it on the card as `/opt/ioquake3`.
+SDL2 pulls in Debian's `libgbm1`, which would shadow our Mesa's in `/usr/local/lib`, so
+`/etc/ld.so.conf.d/00-usr-local.conf` puts `/usr/local/lib` first.
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -1108,6 +1161,8 @@ enables `overo-sgx.service` (`modprobe pvrsrvkm`, `pvrsrvctl --start --no-module
       the card, Debian boots (2026-12-22).
 - [x] GPU: PowerVR SGX530 with TI's DDK 1.17 and TI's Mesa, OpenGL ES 2.0 on the HDMI
       display; 110 MHz, kmscube 50 fps at 720p (2026-12-23).
+- [x] Quake III Arena: ioquake3 + gl4es on the SGX530, 24.6 fps at 640×480, sound through
+      OpenAL (2026-12-23).
 - [x] U-Boot 2027: 512 MiB detected, NAND reads match the backup, USB host with storage and
       keyboard (2026-12-22).
 - [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.

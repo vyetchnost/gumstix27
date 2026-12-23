@@ -1,0 +1,15 @@
+# Quake 3 on the Overo (read by scripts/build-q3.sh): the ioquake3 engine and gl4es, each
+# pinned to a commit; the branch is where that commit is fetched from. Tested together on the
+# board (docs/journey.md, 2026-12-23). The game data (pak0.pk3 from the CD, pak1-pak8 from the
+# 1.32 point release) is not in the repo.
+
+# ioquake3, with patches/ioq3/*.patch (an OpenGL ES 2.0 context for the opengl1 renderer).
+IOQ3_REPO=https://github.com/ioquake/ioq3.git
+IOQ3_BRANCH=main
+IOQ3_REV=2d3151f65e23f5959020ba030d68db546b6729f5
+
+# gl4es: OpenGL 1.5/2.1 on top of OpenGL ES 2.0, so the original fixed-function renderer runs
+# on the SGX530 (which has only OpenGL ES).
+GL4ES_REPO=https://github.com/ptitSeb/gl4es.git
+GL4ES_BRANCH=master
+GL4ES_REV=afa2a3466a91b6e84c284e95e7586107c4cbd869

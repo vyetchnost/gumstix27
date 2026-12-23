@@ -1,0 +1,13 @@
+#!/bin/sh
+# Quake 3 on the HDMI display: SDL2's KMS/DRM backend and the original (opengl1) renderer
+# through gl4es (OpenGL 1.5 on OpenGL ES 2.0), on the SGX530 through /usr/local's Mesa.
+# Sound through OpenAL Soft (apt install libopenal1). Game data in ~/.q3a/baseq3/ (pak0-pak8).
+#   q3 [extra +set ... options]       e.g. q3 +set r_customwidth 800 +set r_customheight 600
+# 640x480: 24.6 fps in timedemo "four"; above that the GPU's fill rate limits it, below the CPU.
+export LD_LIBRARY_PATH=/usr/local/lib
+export SDL_VIDEODRIVER=kmsdrm
+export SDL_VIDEO_GL_DRIVER=/opt/ioquake3/gl4es/libGL.so.1
+export LIBGL_ES=2
+export ALSOFT_CONF=/opt/ioquake3/alsoft.conf
+exec /opt/ioquake3/ioquake3 +set cl_renderer opengl1 +set r_preferOpenGLES 1 \
+  +set r_mode -1 +set r_customwidth 640 +set r_customheight 480 +set r_fullscreen 1 "$@"

@@ -153,6 +153,16 @@ if [ "${SGX:-no}" = yes ]; then
   ln -sf /etc/systemd/system/overo-sgx.service "$R/etc/systemd/system/multi-user.target.wants/"
   echo "   SGX: pvrsrvkm, userspace in /usr/local, overo-sgx.service enabled"
 fi
+# Quake 3 (scripts/build-q3.sh): /opt/ioquake3; the game data is copied to the card by hand.
+if [ "${Q3:-no}" = yes ]; then
+  [ "${SGX:-no}" = yes ] || { echo "Q3=yes needs SGX=yes (the game runs on the GPU)" >&2; exit 1; }
+  [ -f "$OUT/q3/ioquake3-armhf.tar.gz" ] || { echo "Missing $OUT/q3/ioquake3-armhf.tar.gz: run scripts/build-q3.sh (or set Q3=no in configs/card.conf)" >&2; exit 1; }
+  tar -xzf "$OUT/q3/ioquake3-armhf.tar.gz" -C "$R" --no-overwrite-dir
+  install -d -m 0755 "$R/root/.q3a/baseq3"
+  echo "   Quake 3: /opt/ioquake3 (game data goes in /root/.q3a/baseq3/)"
+fi
+# /usr/local/lib first (configs/rootfs-overlay/etc/ld.so.conf.d/00-usr-local.conf).
+chroot "$R" ldconfig
 depmod -b "$R" "$RELEASE"
 cp "$L/config" "$R/boot/config-$RELEASE"
 

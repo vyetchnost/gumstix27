@@ -22,18 +22,22 @@ for f in "$L/boot/zImage" "$L/modules.tar.gz"; do
 done
 SGX=no
 if [ -f "$X/pvrsrvkm.ko" ] && [ -f "$X/sgx-userspace.tar.gz" ]; then SGX=yes; fi
+Q3=no
+if [ $SGX = yes ] && [ -f "$REPO/out/q3/ioquake3-armhf.tar.gz" ]; then Q3=yes; fi
 
 T=/tmp/update-card
-echo "== Copying to $BOARD:$T (kernel $RELEASE, SGX: $SGX)"
+echo "== Copying to $BOARD:$T (kernel $RELEASE, SGX: $SGX, Quake 3: $Q3)"
 ssh "$BOARD" "rm -rf $T && mkdir -p $T/boot"
 scp -q "$L/boot/zImage" "$L"/boot/*.dtb "$BOARD:$T/boot/"
 scp -q "$L/modules.tar.gz" "$L/config" "$BOARD:$T/"
 if [ $SGX = yes ]; then
   scp -q "$X/pvrsrvkm.ko" "$X/sgx-userspace.tar.gz" \
-    "$REPO/configs/rootfs-overlay/etc/systemd/system/overo-sgx.service" "$BOARD:$T/"
+    "$REPO/configs/rootfs-overlay/etc/systemd/system/overo-sgx.service" \
+    "$REPO/configs/rootfs-overlay/etc/ld.so.conf.d/00-usr-local.conf" "$BOARD:$T/"
 fi
+[ $Q3 = yes ] && scp -q "$REPO/out/q3/ioquake3-armhf.tar.gz" "$BOARD:$T/"
 
-ssh "$BOARD" RELEASE="$RELEASE" SGX=$SGX T=$T sh -s <<'REMOTE'
+ssh "$BOARD" RELEASE="$RELEASE" SGX=$SGX Q3=$Q3 T=$T sh -s <<'REMOTE'
 set -eu
 F=/boot/firmware
 echo "== Boot partition ($F)"
@@ -50,6 +54,7 @@ if [ "$SGX" = yes ]; then
   echo "== SGX"
   install -D -m 0644 $T/pvrsrvkm.ko /usr/lib/modules/$RELEASE/extra/pvrsrvkm.ko
   tar -xzf $T/sgx-userspace.tar.gz -C / --no-overwrite-dir
+  install -m 0644 $T/00-usr-local.conf /etc/ld.so.conf.d/00-usr-local.conf
   ldconfig
   install -m 0644 $T/overo-sgx.service /etc/systemd/system/overo-sgx.service
   systemctl daemon-reload
@@ -60,6 +65,13 @@ if [ "$SGX" = yes ]; then
     sed -i 's/^optargs=\(.*\)$/optargs=\1 cma=96M/; s/^optargs= cma=96M$/optargs=cma=96M/' $F/uEnv.txt
     echo "   uEnv.txt: $(grep '^optargs=' $F/uEnv.txt)"
   fi
+fi
+if [ "$Q3" = yes ]; then
+  echo "== Quake 3 (/opt/ioquake3)"
+  tar -xzf $T/ioquake3-armhf.tar.gz -C / --no-overwrite-dir
+  mkdir -p /root/.q3a/baseq3
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q libsdl2-2.0-0 libopenal1 > /dev/null
+  ldconfig
 fi
 depmod -a "$RELEASE"
 sync

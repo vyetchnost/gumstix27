@@ -1,0 +1,41 @@
+From 1c5715874d800b3c69585126d5f4f751bafca68a Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Wed, 23 Dec 2026 12:39:43 -0700
+Subject: [PATCH] sdl: OpenGL ES 2.0 context for the fixed-function renderer
+ with r_preferOpenGLES 1
+
+The opengl1 renderer only asks for an OpenGL 1.1 context, which EGL
+platforms without desktop OpenGL (OpenGL ES-only GPUs such as the PowerVR
+SGX, through SDL's KMS/DRM driver) cannot create. With r_preferOpenGLES 1,
+try an OpenGL ES 2.0 context first, for an OpenGL-on-GLES layer such as
+gl4es loaded as SDL_VIDEO_GL_DRIVER, which provides the OpenGL 1.x
+functions on top of it. Without that cvar nothing changes.
+---
+ code/sdl/sdl_glimp.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/code/sdl/sdl_glimp.c b/code/sdl/sdl_glimp.c
+index d5c38f6..11cb726 100644
+--- a/code/sdl/sdl_glimp.c
++++ b/code/sdl/sdl_glimp.c
+@@ -582,6 +582,17 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
+ 			numContexts++;
+ 		}
+ 	} else {
++		// r_preferOpenGLES 1 with a fixed-function renderer: create an OpenGL ES 2.0 context
++		// for an OpenGL-on-GLES layer such as gl4es (SDL_VIDEO_GL_DRIVER=.../libGL.so.1), which
++		// then provides the OpenGL 1.x functions. On EGL without desktop OpenGL there is no
++		// other way to get a context for this renderer.
++		if ( r_preferOpenGLES->integer == 1 ) {
++			contexts[numContexts].profileMask = SDL_GL_CONTEXT_PROFILE_ES;
++			contexts[numContexts].majorVersion = 2;
++			contexts[numContexts].minorVersion = 0;
++			numContexts++;
++		}
++
+ 		contexts[numContexts].profileMask = 0;
+ 		contexts[numContexts].majorVersion = 1;
+ 		contexts[numContexts].minorVersion = 1;
+-- 
+2.43.0
+
