@@ -38,6 +38,7 @@ the SD card before NAND, so the new stack boots entirely from the card.
 | `scripts/build-linux.sh` | Build zImage, device trees and modules in Docker |
 | `scripts/build-sgx.sh` | Build the GPU stack (TI's SGX kernel module and userspace, TI's Mesa, kmscube; `configs/sgx.version`) |
 | `scripts/build-card.sh` | Build a bootable Debian SD card image, `out/overo-trixie.img` |
+| `scripts/update-card.sh` | Update a running card over SSH from `out/` (kernel, and the GPU stack if built) |
 | `scripts/mksdimg.sh` | Make an SD card image from the 2012 stock Ångström release |
 | `configs/` | Kernel config fragment, card settings, files added to the root filesystem |
 | `patches/` | Our U-Boot and Linux patches |
@@ -55,6 +56,9 @@ scripts/get-linux.sh         # once, or after changing LINUX_TAG or patches
 scripts/build-linux.sh       # out/linux/boot/zImage, *.dtb, modules.tar.gz
 scripts/build-sgx.sh         # out/sgx/: GPU module and userspace (after build-linux.sh; SGX=yes)
 scripts/build-card.sh        # out/overo-trixie.img (Debian base cached in out/cache/)
+
+# or, to update the card that's in the board instead of writing a new one:
+scripts/update-card.sh root@192.168.0.33 && ssh root@192.168.0.33 reboot
 
 diskutil list                                  # find the card: check the size!
 diskutil unmountDisk /dev/diskN
