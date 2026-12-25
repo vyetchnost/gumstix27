@@ -1,7 +1,7 @@
-From 015808fbfeaf6e74337b33f82ee94eb9d124a323 Mon Sep 17 00:00:00 2001
+From 1d62d89b3a1e8cdb9772f27da926764ce4235790 Mon Sep 17 00:00:00 2001
 From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
 Date: Fri, 25 Dec 2026 06:09:42 -0700
-Subject: [PATCH 3/3] ARM: run VFP in flush-to-zero, default NaN mode
+Subject: [PATCH 3/4] ARM: run VFP in flush-to-zero, default NaN mode
 
 The Cortex-A8 only runs single-precision VFP instructions in its NEON
 pipeline in this mode; its own VFP unit is several times slower.

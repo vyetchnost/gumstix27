@@ -1,7 +1,7 @@
-From c99a0e382904c68546a474d0d4d2164f95688abe Mon Sep 17 00:00:00 2001
+From 33d27a14044c07ad399c49b8542b75dc36be28d9 Mon Sep 17 00:00:00 2001
 From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
 Date: Fri, 25 Dec 2026 06:09:42 -0700
-Subject: [PATCH 1/3] Add an OpenGL ES 2.0 renderer (-gles)
+Subject: [PATCH 1/4] Add an OpenGL ES 2.0 renderer (-gles)
 
 The renderer needs OpenGL 3.2 core, which embedded and older GPUs such as
 the PowerVR SGX530 (OMAP3) don't have. Put what it uses of OpenGL behind
@@ -19,17 +19,122 @@ For both: don't blend for AT_TEXTURE, which replaced the destination anyway
 (GL_ONE, GL_ZERO); don't repeat active texture and viewport calls; load the
 function pointers again after the library was unloaded. -glstats prints the
 frame rate and draw statistics.
+
+Keep texture names in 32 bits: the SGX530 driver's are above 65535, and cut
+to 16 bits every texture was an empty one, drawn in black.
+
+Movie frames are uploaded as just the picture instead of a 1024 x 1024
+bitmap. A gamma setting that makes no sense is replaced by the default.
 ---
+ Descent3/d3movie.cpp        |  75 ++--
  USAGE.md                    |  30 ++
+ lib/renderer.h              |   6 +
  renderer/CMakeLists.txt     |   2 +
- renderer/HardwareOpenGL.cpp | 557 ++++++++++++++++++++++--------------
- renderer/RendererBackend.h  |  68 +++++
- renderer/RendererGLES.h     | 474 ++++++++++++++++++++++++++++++
+ renderer/HardwareOpenGL.cpp | 688 ++++++++++++++++++++++++------------
+ renderer/RendererBackend.h  |  68 ++++
+ renderer/RendererGLES.h     | 474 +++++++++++++++++++++++++
  renderer/dyna_gl.h          |  25 +-
- 6 files changed, 936 insertions(+), 220 deletions(-)
+ 8 files changed, 1087 insertions(+), 281 deletions(-)
  create mode 100644 renderer/RendererBackend.h
  create mode 100644 renderer/RendererGLES.h
 
+diff --git a/Descent3/d3movie.cpp b/Descent3/d3movie.cpp
+index 9da4135..7fe0a28 100644
+--- a/Descent3/d3movie.cpp
++++ b/Descent3/d3movie.cpp
+@@ -244,32 +244,37 @@ void BlitToMovieBitmap(uint8_t *buf, uint32_t bufw, uint32_t bufh, uint32_t hico
+   }
+ }
+ 
+-void CallbackShowFrame(uint8_t *buf, uint32_t bufw, uint32_t bufh, uint32_t sx, uint32_t sy,
+-                       uint32_t w, uint32_t h, uint32_t dstx, uint32_t dsty, uint32_t hicolor) {
+-  // prepare our bitmap
+-  int texW, texH;
+-  BlitToMovieBitmap(buf, bufw, bufh, hicolor, true, texW, texH);
+-
+-  // calculate UVs from texture
+-  unsigned int drawWidth = bufw;
+-  unsigned int drawHeight = bufh;
+-  float u = float(drawWidth - 1) / float(texW - 1);
+-  float v = float(drawHeight - 1) / float(texH - 1);
+-
+-  StartFrame(0, 0, 640, 480, false);
+-
++// Clears the screen and draws a frame of the movie
++static void DrawMovieFrame(uint8_t *buf, uint32_t bufw, uint32_t bufh, uint32_t dstx, uint32_t dsty,
++                           uint32_t hicolor) {
+   rend_ClearScreen(GR_BLACK);
+-  rend_SetAlphaType(AT_CONSTANT);
+-  rend_SetAlphaValue(255);
+-  rend_SetLighting(LS_NONE);
+-  rend_SetColorModel(CM_MONO);
+-  rend_SetOverlayType(OT_NONE);
+-  rend_SetWrapType(WT_CLAMP);
+-  rend_SetFiltering(0);
+   rend_SetZBufferState(0);
+-  rend_DrawScaledBitmap(dstx, dsty, dstx + drawWidth, dsty + drawHeight, Movie_bm_handle, 0.0f, 0.0f, u, v);
+-  rend_SetFiltering(1);
++  if (!rend_DrawMovieFrame(buf, bufw, bufh, hicolor != 0, CurrentPalette, dstx, dsty)) {
++    // prepare our bitmap
++    int texW, texH;
++    BlitToMovieBitmap(buf, bufw, bufh, hicolor, true, texW, texH);
++
++    // calculate UVs from texture
++    float u = float(bufw - 1) / float(texW - 1);
++    float v = float(bufh - 1) / float(texH - 1);
++
++    rend_SetAlphaType(AT_CONSTANT);
++    rend_SetAlphaValue(255);
++    rend_SetLighting(LS_NONE);
++    rend_SetColorModel(CM_MONO);
++    rend_SetOverlayType(OT_NONE);
++    rend_SetWrapType(WT_CLAMP);
++    rend_SetFiltering(0);
++    rend_DrawScaledBitmap(dstx, dsty, dstx + bufw, dsty + bufh, Movie_bm_handle, 0.0f, 0.0f, u, v);
++    rend_SetFiltering(1);
++  }
+   rend_SetZBufferState(1);
++}
++
++void CallbackShowFrame(uint8_t *buf, uint32_t bufw, uint32_t bufh, uint32_t sx, uint32_t sy,
++                       uint32_t w, uint32_t h, uint32_t dstx, uint32_t dsty, uint32_t hicolor) {
++  StartFrame(0, 0, 640, 480, false);
++  DrawMovieFrame(buf, bufw, bufh, dstx, dsty, hicolor);
+ 
+   // call our callback
+   if (Movie_callback != nullptr) {
+@@ -285,30 +290,8 @@ void CallbackShowFrame(uint8_t *buf, uint32_t bufw, uint32_t bufh, uint32_t sx,
+ // This callback is same as CallbackShowFrame() but don't flip renderer at end, so there no flickering
+ void CallbackShowFrameNoFlip(unsigned char *buf, unsigned int bufw, unsigned int bufh, unsigned int sx, unsigned int sy,
+                        unsigned int w, unsigned int h, unsigned int dstx, unsigned int dsty, unsigned int hicolor) {
+-  // prepare our bitmap
+-  int texW, texH;
+-  BlitToMovieBitmap(buf, bufw, bufh, hicolor, true, texW, texH);
+-
+-  // calculate UVs from texture
+-  unsigned int drawWidth = bufw;
+-  unsigned int drawHeight = bufh;
+-  float u = float(drawWidth - 1) / float(texW - 1);
+-  float v = float(drawHeight - 1) / float(texH - 1);
+-
+   StartFrame(0, 0, 640, 480, false);
+-
+-  rend_ClearScreen(GR_BLACK);
+-  rend_SetAlphaType(AT_CONSTANT);
+-  rend_SetAlphaValue(255);
+-  rend_SetLighting(LS_NONE);
+-  rend_SetColorModel(CM_MONO);
+-  rend_SetOverlayType(OT_NONE);
+-  rend_SetWrapType(WT_CLAMP);
+-  rend_SetFiltering(0);
+-  rend_SetZBufferState(0);
+-  rend_DrawScaledBitmap(dstx, dsty, dstx + drawWidth, dsty + drawHeight, Movie_bm_handle, 0.0f, 0.0f, u, v);
+-  rend_SetFiltering(1);
+-  rend_SetZBufferState(1);
++  DrawMovieFrame(buf, bufw, bufh, dstx, dsty, hicolor);
+ 
+   // call our callback
+   if (Movie_callback != nullptr) {
 diff --git a/USAGE.md b/USAGE.md
 index 65a1015..13e7492 100644
 --- a/USAGE.md
@@ -71,6 +176,23 @@ index 65a1015..13e7492 100644
  - `-height <height>`
  
      **Type:** integer
+diff --git a/lib/renderer.h b/lib/renderer.h
+index 13aaf47..d28d99e 100644
+--- a/lib/renderer.h
++++ b/lib/renderer.h
+@@ -477,6 +477,12 @@ void rend_Close();
+ 
+ // Draws a scaled 2d bitmap to our buffer
+ // NOTE: scripts are expecting the old prototype that has a zvalue (which is ignored) before color
++// Draws a frame of a movie at x, y. The pixels are 16-bit (1555, whatever the top bit) if hicolor, or else 8-bit
++// with a palette of 256 16-bit colors. Returns false if the renderer has no special way to do this; the caller then
++// has to use a bitmap.
++bool rend_DrawMovieFrame(const uint8_t *pixels, int width, int height, bool hicolor, const uint16_t *palette, int x,
++                         int y);
++
+ void rend_DrawScaledBitmap(int x1, int y1, int x2, int y2, int bm, float u0, float v0, float u1, float v1,
+                            int color = -1, const float *alphas = nullptr);
+ 
 diff --git a/renderer/CMakeLists.txt b/renderer/CMakeLists.txt
 index 07b10ec..862e4d4 100644
 --- a/renderer/CMakeLists.txt
@@ -85,7 +207,7 @@ index 07b10ec..862e4d4 100644
    ${SHADERS_H}
  )
 diff --git a/renderer/HardwareOpenGL.cpp b/renderer/HardwareOpenGL.cpp
-index a2dbffa..95f9640 100644
+index a2dbffa..fb81d08 100644
 --- a/renderer/HardwareOpenGL.cpp
 +++ b/renderer/HardwareOpenGL.cpp
 @@ -18,9 +18,11 @@
@@ -177,7 +299,8 @@ index a2dbffa..95f9640 100644
 +      dglPolygonOffset(-1.0f, -1.0f);
 +    }
 +  }
-+
+ 
+-  void setFogColor(ddgr_color color) {
 +  void draw(GLenum mode, PosColorUVVertex const *vertices, size_t count) override {
 +    dglDrawArrays(mode, addVertexData(vertices, vertices + count), count);
 +    draw_calls_++;
@@ -193,8 +316,7 @@ index a2dbffa..95f9640 100644
 +    draw_calls_ = 0;
 +    return calls;
 +  }
- 
--  void setFogColor(ddgr_color color) {
++
 +  void setFogColor(ddgr_color color) override {
      shader_.setUniform4fv("u_fog_color", GR_COLOR_RED(color) / 255.0f, GR_COLOR_GREEN(color) / 255.0f,
                            GR_COLOR_BLUE(color) / 255.0f, 1);
@@ -224,17 +346,34 @@ index a2dbffa..95f9640 100644
  
  #ifndef GL_UNSIGNED_SHORT_5_5_5_1
  #define GL_UNSIGNED_SHORT_5_5_5_1 0x8034
-@@ -189,6 +236,9 @@ static int OpenGL_packed_pixels = 0;
+@@ -188,7 +235,13 @@ static int OpenGL_sets_this_frame[10];
+ static int OpenGL_packed_pixels = 0;
  static std::vector<GLuint> textures_;
  static int OpenGL_cache_initted = 0;
- static int OpenGL_last_bound[2];
+-static int OpenGL_last_bound[2];
++static GLuint OpenGL_last_bound[2];
 +static int OpenGL_active_texture = -1;
++static GLuint OpenGL_movie_textures[3]; // see rend_DrawMovieFrame()
++static int OpenGL_movie_width = 0, OpenGL_movie_height = 0;
++static size_t OpenGL_movie_next = 0;
 +static float OpenGL_texture_gamma = 1.0f; // the gamma correction in the translate tables
 +static int OpenGL_viewport[4] = {-1, -1, -1, -1};
  
  extern int gpu_last_frame_polys_drawn;
  extern int gpu_last_frame_verts_processed;
-@@ -221,11 +271,28 @@ bool opengl_Blending_on = false;
+@@ -197,8 +250,9 @@ extern int gpu_last_uploaded;
+ extern float gpu_Alpha_factor;
+ extern float gpu_Alpha_multiplier;
+ 
+-uint16_t *OpenGL_bitmap_remap = nullptr;
+-uint16_t *OpenGL_lightmap_remap = nullptr;
++// Texture names, 0 for none yet. A driver may pick any 32-bit name: the SGX530's start at 0x11171.
++GLuint *OpenGL_bitmap_remap = nullptr;
++GLuint *OpenGL_lightmap_remap = nullptr;
+ uint8_t *OpenGL_bitmap_states = nullptr;
+ uint8_t *OpenGL_lightmap_states = nullptr;
+ 
+@@ -221,11 +275,28 @@ bool opengl_Blending_on = false;
  static oeApplication *ParentApplication = nullptr;
  
  static GLuint GOpenGLFBO = 0;
@@ -263,7 +402,20 @@ index a2dbffa..95f9640 100644
  // returns true if the passed in extension name is supported
  bool opengl_CheckExtension(std::string_view extName) {
    GLint numExtensions;
-@@ -250,7 +317,7 @@ int opengl_MakeTextureObject(int tn) {
+@@ -243,6 +314,12 @@ void opengl_GetInformation() {
+   LOG_INFO.printf("OpenGL Vendor: %s", dglGetString(GL_VENDOR));
+   LOG_INFO.printf("OpenGL Renderer: %s", dglGetString(GL_RENDERER));
+   LOG_INFO.printf("OpenGL Version: %s", dglGetString(GL_VERSION));
++  int red = 0, alpha = 0, depth = 0;
++  SDL_GL_GetAttribute(SDL_GL_RED_SIZE, &red);
++  SDL_GL_GetAttribute(SDL_GL_ALPHA_SIZE, &alpha);
++  SDL_GL_GetAttribute(SDL_GL_DEPTH_SIZE, &depth);
++  LOG_INFO.printf("OpenGL window: %d-bit channels, %d-bit alpha, %d-bit depth, drawing %s", red, alpha, depth,
++                  GOpenGLFBO ? "through a framebuffer object" : "directly");
+ }
+ 
+ int opengl_MakeTextureObject(int tn) {
+@@ -250,7 +327,7 @@ int opengl_MakeTextureObject(int tn) {
    dglGenTextures(1, &num);
    textures_.push_back(num);
  
@@ -272,7 +424,35 @@ index a2dbffa..95f9640 100644
  
    dglBindTexture(GL_TEXTURE_2D, num);
    dglPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-@@ -314,7 +381,7 @@ void opengl_SetDefaults() {
+@@ -270,9 +347,9 @@ int opengl_MakeTextureObject(int tn) {
+ 
+ int opengl_InitCache() {
+ 
+-  OpenGL_bitmap_remap = mem_rmalloc<uint16_t>(MAX_BITMAPS);
++  OpenGL_bitmap_remap = mem_rmalloc<GLuint>(MAX_BITMAPS);
+   ASSERT(OpenGL_bitmap_remap);
+-  OpenGL_lightmap_remap = mem_rmalloc<uint16_t>(MAX_LIGHTMAPS);
++  OpenGL_lightmap_remap = mem_rmalloc<GLuint>(MAX_LIGHTMAPS);
+   ASSERT(OpenGL_lightmap_remap);
+ 
+   OpenGL_bitmap_states = mem_rmalloc<uint8_t>(MAX_BITMAPS);
+@@ -283,13 +360,13 @@ int opengl_InitCache() {
+   // Setup textures and cacheing
+   int i;
+   for (i = 0; i < MAX_BITMAPS; i++) {
+-    OpenGL_bitmap_remap[i] = 65535;
++    OpenGL_bitmap_remap[i] = 0;
+     OpenGL_bitmap_states[i] = 255;
+     GameBitmaps[i].flags |= BF_CHANGED | BF_BRAND_NEW;
+   }
+ 
+   for (i = 0; i < MAX_LIGHTMAPS; i++) {
+-    OpenGL_lightmap_remap[i] = 65535;
++    OpenGL_lightmap_remap[i] = 0;
+     OpenGL_lightmap_states[i] = 255;
+     GameLightmaps[i].flags |= LF_CHANGED | LF_BRAND_NEW;
+   }
+@@ -314,7 +391,7 @@ void opengl_SetDefaults() {
    gpu_state.cur_alpha_type = AT_TEXTURE;
  
    // Enable some states
@@ -281,7 +461,18 @@ index a2dbffa..95f9640 100644
    dglEnable(GL_DITHER);
    opengl_Blending_on = true;
  
-@@ -337,16 +404,30 @@ void opengl_SetDefaults() {
+@@ -326,8 +403,8 @@ void opengl_SetDefaults() {
+   rend_SetColorModel(CM_RGB);
+   rend_SetZBufferState(1);
+   rend_SetGammaValue(gpu_preferred_state.gamma);
+-  OpenGL_last_bound[0] = 9999999;
+-  OpenGL_last_bound[1] = 9999999;
++  OpenGL_last_bound[0] = ~0u;
++  OpenGL_last_bound[1] = ~0u;
+   OpenGL_multitexture_state = false;
+ 
+   dglEnable(GL_SCISSOR_TEST);
+@@ -337,16 +414,30 @@ void opengl_SetDefaults() {
    gpu_BindTexture(BAD_BITMAP_HANDLE, MAP_TYPE_BITMAP, 0);
    gpu_BindTexture(BAD_BITMAP_HANDLE, MAP_TYPE_BITMAP, 1);
  
@@ -317,7 +508,7 @@ index a2dbffa..95f9640 100644
  int opengl_Setup(oeApplication *app, const int *width, const int *height) {
    int winw = Video_res_list[Current_video_resolution_id].width;
    int winh = Video_res_list[Current_video_resolution_id].height;
-@@ -364,6 +445,14 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -364,6 +455,14 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
      }
    }
  
@@ -332,7 +523,7 @@ index a2dbffa..95f9640 100644
    if (!Already_loaded) {
      char gl_library[256];
      int arg;
-@@ -408,10 +497,6 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -408,10 +507,6 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
@@ -343,7 +534,7 @@ index a2dbffa..95f9640 100644
    if (!GSDLWindow) {
      int display_num = 0;
      int display_arg = FindArg("-display");
-@@ -420,6 +505,9 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -420,6 +515,9 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
      // High-DPI support
      {
        float scale = SDL_GetDisplayContentScale(Display_id);
@@ -353,7 +544,7 @@ index a2dbffa..95f9640 100644
        LOG_WARNING.printf("Using content scale %f", scale);
        winw = std::floor(static_cast<float>(winw) * scale);
        winh = std::floor(static_cast<float>(winh) * scale);
-@@ -445,6 +533,8 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -445,6 +543,8 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
      rend_SetFullScreen(Game_fullscreen);
    } else if (!Game_fullscreen) {
      SDL_SetWindowSize(GSDLWindow, winw, winh);
@@ -362,7 +553,7 @@ index a2dbffa..95f9640 100644
    }
  
    if (!GSDLGLContext) {
-@@ -458,7 +548,7 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -458,7 +558,7 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
    }
  
    try {
@@ -371,7 +562,7 @@ index a2dbffa..95f9640 100644
    } catch (std::exception const &ex) {
      // TODO: more raii-esque construction and cleanup here
      SDL_GL_DestroyContext(GSDLGLContext);
-@@ -471,6 +561,10 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -471,6 +571,10 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
      return 0;
    }
  
@@ -382,7 +573,7 @@ index a2dbffa..95f9640 100644
    // clear the window framebuffer to start.
    dglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
    dglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-@@ -486,7 +580,10 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -486,7 +590,10 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
      dglDeleteFramebuffers(1, &GOpenGLFBO);
      dglDeleteRenderbuffers(1, &GOpenGLRBOColor);
      dglDeleteRenderbuffers(1, &GOpenGLRBODepth);
@@ -394,7 +585,7 @@ index a2dbffa..95f9640 100644
    }
  
    const GLsizei w = (GLsizei)*width;
-@@ -495,13 +592,36 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -495,13 +602,36 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
    GOpenGLFBOWidth = w;
    GOpenGLFBOHeight = h;
  
@@ -435,7 +626,7 @@ index a2dbffa..95f9640 100644
  
    dglGenRenderbuffers(1, &GOpenGLRBODepth);
    dglBindRenderbuffer(GL_RENDERBUFFER, GOpenGLRBODepth);
-@@ -525,14 +645,58 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -525,14 +655,67 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
      return 0;
    }
  
@@ -496,10 +687,19 @@ index a2dbffa..95f9640 100644
 +      opengl_4444_translate_table[i] = INTEL_INT(pix);
 +    }
 +  }
++}
++
++// A damaged setting must not black out the game: 1/gamma is an exponent, and with a gamma of 0
++// everything but pure white, red, green, ... turns black. The menu offers 1.0 to 3.0.
++static float opengl_CheckGamma(float gamma) {
++  if (gamma >= 0.5f && gamma <= 5.0f) // also false for NaN
++    return gamma;
++  LOG_WARNING.printf("Gamma setting %f makes no sense, using 1.5", gamma);
++  return 1.5f;
  }
  
  // Sets up our OpenGL rendering context
-@@ -540,7 +704,6 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+@@ -540,12 +723,12 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
  int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
    int width, height;
    int retval = 1;
@@ -507,7 +707,13 @@ index a2dbffa..95f9640 100644
  
    LOG_INFO << "Setting up opengl mode!";
  
-@@ -573,10 +736,11 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+   if (pref_state) {
+     gpu_preferred_state = *pref_state;
++    gpu_preferred_state.gamma = opengl_CheckGamma(gpu_preferred_state.gamma);
+   }
+ 
+   if (app != nullptr) {
+@@ -573,10 +756,11 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
    opengl_GetInformation();
  
    // Do we have packed pixel formats?
@@ -520,7 +726,7 @@ index a2dbffa..95f9640 100644
    if (OpenGL_packed_pixels) {
      opengl_packed_Upload_data = mem_rmalloc<uint16_t>(2048 * 2048);
      opengl_packed_Translate_table = mem_rmalloc<uint16_t>(65536);
-@@ -585,46 +749,8 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+@@ -585,46 +769,8 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
      ASSERT(opengl_packed_Upload_data);
      ASSERT(opengl_packed_Translate_table);
      ASSERT(opengl_packed_4444_translate_table);
@@ -569,7 +775,7 @@ index a2dbffa..95f9640 100644
      opengl_Upload_data = mem_rmalloc<uint32_t>(2048 * 2048);
      opengl_Translate_table = mem_rmalloc<uint32_t>(65536);
      opengl_4444_translate_table = mem_rmalloc<uint32_t>(65536);
-@@ -632,64 +758,9 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+@@ -632,64 +778,9 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
      ASSERT(opengl_Upload_data);
      ASSERT(opengl_Translate_table);
      ASSERT(opengl_4444_translate_table);
@@ -636,7 +842,26 @@ index a2dbffa..95f9640 100644
  
    opengl_SetDefaults();
  
-@@ -717,7 +788,7 @@ void opengl_Close(const bool just_resizing) {
+@@ -699,7 +790,8 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+ 
+   gpu_state.initted = 1;
+ 
+-  LOG_INFO.printf("OpenGL initialization at %d x %d was successful.", width, height);
++  LOG_INFO.printf("OpenGL initialization at %d x %d was successful, gamma %.2f.", width, height,
++                  gpu_preferred_state.gamma);
+ 
+   return retval;
+ }
+@@ -710,6 +802,8 @@ void opengl_Close(const bool just_resizing) {
+ 
+   dglDeleteTextures(textures_.size(), textures_.data());
+   textures_.clear();
++  std::fill(std::begin(OpenGL_movie_textures), std::end(OpenGL_movie_textures), 0); // they were in textures_
++  OpenGL_movie_width = OpenGL_movie_height = 0;
+ 
+   gRenderer.reset();
+ 
+@@ -717,7 +811,7 @@ void opengl_Close(const bool just_resizing) {
      SDL_GL_MakeCurrent(nullptr, nullptr);
      SDL_GL_DestroyContext(GSDLGLContext);
      GSDLGLContext = nullptr;
@@ -645,24 +870,24 @@ index a2dbffa..95f9640 100644
    }
  
    if (!just_resizing && GSDLWindow) {
-@@ -725,30 +796,18 @@ void opengl_Close(const bool just_resizing) {
+@@ -725,30 +819,18 @@ void opengl_Close(const bool just_resizing) {
      GSDLWindow = nullptr;
    }
  
 -  if (OpenGL_packed_pixels) {
 -    if (opengl_packed_Upload_data) {
 -      mem_free(opengl_packed_Upload_data);
-+  auto const release = [](auto *&data) {
-+    if (data) {
-+      mem_free(data);
-+      data = nullptr;
-     }
+-    }
 -    if (opengl_packed_Translate_table) {
 -      mem_free(opengl_packed_Translate_table);
 -    }
 -    if (opengl_packed_4444_translate_table) {
 -      mem_free(opengl_packed_4444_translate_table);
--    }
++  auto const release = [](auto *&data) {
++    if (data) {
++      mem_free(data);
++      data = nullptr;
+     }
 -    opengl_packed_Upload_data = nullptr;
 -    opengl_packed_Translate_table = nullptr;
 -    opengl_packed_4444_translate_table = nullptr;
@@ -687,7 +912,14 @@ index a2dbffa..95f9640 100644
  
    if (OpenGL_cache_initted) {
      mem_free(OpenGL_lightmap_remap);
-@@ -769,7 +828,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+@@ -763,13 +845,13 @@ void opengl_Close(const bool just_resizing) {
+ }
+ 
+ // Takes our 16bit format and converts it into the memory scheme that OpenGL wants
+-void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int replace, int tn) {
++void opengl_TranslateBitmapToOpenGL(GLuint texnum, int bm_handle, int map_type, int replace, int tn) {
+   uint16_t *bm_ptr;
+ 
    int w, h;
    int size;
  
@@ -696,7 +928,7 @@ index a2dbffa..95f9640 100644
  
    if (map_type == MAP_TYPE_LIGHTMAP) {
      if (GameLightmaps[bm_handle].flags & LF_BRAND_NEW)
-@@ -798,7 +857,12 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+@@ -798,7 +880,12 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
      OpenGL_last_bound[tn] = texnum;
    }
  
@@ -710,7 +942,7 @@ index a2dbffa..95f9640 100644
      if (map_type == MAP_TYPE_LIGHTMAP) {
        uint16_t *left_data = (uint16_t *)opengl_packed_Upload_data;
        int bm_left = 0;
-@@ -814,7 +878,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+@@ -814,7 +901,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
          dglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size, size, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
                           opengl_packed_Upload_data);
        } else {
@@ -719,7 +951,7 @@ index a2dbffa..95f9640 100644
                        opengl_packed_Upload_data);
        }
      } else {
-@@ -836,9 +900,18 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+@@ -836,9 +923,18 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
            w = bm_w(bm_handle, NUM_MIP_LEVELS - 1);
            h = bm_h(bm_handle, NUM_MIP_LEVELS - 1);
  
@@ -738,7 +970,7 @@ index a2dbffa..95f9640 100644
            if ((w < 1) || (h < 1))
              continue;
          }
-@@ -857,7 +930,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+@@ -857,7 +953,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
              dglTexSubImage2D(GL_TEXTURE_2D, m, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4,
                               opengl_packed_Upload_data);
            } else {
@@ -747,7 +979,7 @@ index a2dbffa..95f9640 100644
                            opengl_packed_Upload_data);
            }
          } else {
-@@ -870,7 +943,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+@@ -870,7 +966,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
              dglTexSubImage2D(GL_TEXTURE_2D, m, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
                               opengl_packed_Upload_data);
            } else {
@@ -756,7 +988,34 @@ index a2dbffa..95f9640 100644
                            opengl_packed_Upload_data);
            }
          }
-@@ -1000,7 +1073,7 @@ int opengl_MakeBitmapCurrent(int handle, int map_type, int tn) {
+@@ -952,7 +1048,7 @@ extern bool Force_one_texture;
+ // Utilizes a LRU cacheing scheme to select/upload textures the opengl driver
+ int opengl_MakeBitmapCurrent(int handle, int map_type, int tn) {
+   int w, h;
+-  int texnum;
++  GLuint texnum;
+ 
+   if (map_type == MAP_TYPE_LIGHTMAP) {
+     w = GameLightmaps[handle].square_res;
+@@ -973,7 +1069,7 @@ int opengl_MakeBitmapCurrent(int handle, int map_type, int tn) {
+ 
+   // See if the bitmaps is already in the cache
+   if (map_type == MAP_TYPE_LIGHTMAP) {
+-    if (OpenGL_lightmap_remap[handle] == 65535) {
++    if (OpenGL_lightmap_remap[handle] == 0) {
+       texnum = opengl_MakeTextureObject(tn);
+       SET_WRAP_STATE(OpenGL_lightmap_states[handle], 1);
+       SET_FILTER_STATE(OpenGL_lightmap_states[handle], 0);
+@@ -985,7 +1081,7 @@ int opengl_MakeBitmapCurrent(int handle, int map_type, int tn) {
+         opengl_TranslateBitmapToOpenGL(texnum, handle, map_type, 1, tn);
+     }
+   } else {
+-    if (OpenGL_bitmap_remap[handle] == 65535) {
++    if (OpenGL_bitmap_remap[handle] == 0) {
+       texnum = opengl_MakeTextureObject(tn);
+       SET_WRAP_STATE(OpenGL_bitmap_states[handle], 1);
+       SET_FILTER_STATE(OpenGL_bitmap_states[handle], 0);
+@@ -1000,7 +1096,7 @@ int opengl_MakeBitmapCurrent(int handle, int map_type, int tn) {
    }
  
    if (OpenGL_last_bound[tn] != texnum) {
@@ -765,7 +1024,7 @@ index a2dbffa..95f9640 100644
  
      dglBindTexture(GL_TEXTURE_2D, texnum);
      OpenGL_last_bound[tn] = texnum;
-@@ -1029,7 +1102,7 @@ void opengl_MakeWrapTypeCurrent(int handle, int map_type, int tn) {
+@@ -1029,7 +1125,7 @@ void opengl_MakeWrapTypeCurrent(int handle, int map_type, int tn) {
    if (uwrap == dest_wrap)
      return;
  
@@ -774,7 +1033,7 @@ index a2dbffa..95f9640 100644
  
    OpenGL_sets_this_frame[1]++;
  
-@@ -1072,7 +1145,7 @@ void opengl_MakeFilterTypeCurrent(int handle, int map_type, int tn) {
+@@ -1072,7 +1168,7 @@ void opengl_MakeFilterTypeCurrent(int handle, int map_type, int tn) {
    if (magf == dest_state)
      return;
  
@@ -783,8 +1042,11 @@ index a2dbffa..95f9640 100644
  
    OpenGL_sets_this_frame[2]++;
  
-@@ -1133,11 +1206,30 @@ void gpu_DrawFlatPolygon3D(g3Point **p, int nv) {
+@@ -1131,13 +1227,33 @@ void gpu_DrawFlatPolygon3D(g3Point **p, int nv) {
+ 
+ // Sets the gamma correction value
  void rend_SetGammaValue(float val) {
++  val = opengl_CheckGamma(val);
    gpu_preferred_state.gamma = val;
    gRenderer->setGammaCorrection(val);
 +  if (OpenGL_ES && val != OpenGL_texture_gamma) {
@@ -814,7 +1076,7 @@ index a2dbffa..95f9640 100644
      SDL_SetWindowFullscreen(GSDLWindow, fullscreen);
      SDL_SyncWindow(GSDLWindow);
    }
-@@ -1326,7 +1418,7 @@ void gpu_RenderPolygon(PosColorUVVertex *vData, uint32_t nv) {
+@@ -1326,7 +1442,7 @@ void gpu_RenderPolygon(PosColorUVVertex *vData, uint32_t nv) {
    gRenderer->setTextureEnabled(1, false);
  
    // draw the data in the arrays
@@ -823,7 +1085,7 @@ index a2dbffa..95f9640 100644
  
    if (gpu_state.cur_texture_quality == 0) {
      // re-enable textures
-@@ -1340,7 +1432,7 @@ void gpu_RenderPolygon(PosColorUVVertex *vData, uint32_t nv) {
+@@ -1340,7 +1456,7 @@ void gpu_RenderPolygon(PosColorUVVertex *vData, uint32_t nv) {
  void gpu_RenderPolygonUV2(PosColorUV2Vertex *vData, uint32_t nv) {
    gRenderer->setTextureEnabled(1, true);
  
@@ -832,7 +1094,7 @@ index a2dbffa..95f9640 100644
    OpenGL_polys_drawn++;
    OpenGL_verts_processed += nv;
  
-@@ -1364,7 +1456,7 @@ void rend_SetLighting(light_state state) {
+@@ -1364,7 +1480,7 @@ void rend_SetLighting(light_state state) {
    if (state == gpu_state.cur_light_state)
      return; // No redundant state setting
  
@@ -841,7 +1103,7 @@ index a2dbffa..95f9640 100644
  
    OpenGL_sets_this_frame[4]++;
  
-@@ -1405,7 +1497,7 @@ void rend_SetTextureType(texture_type state) {
+@@ -1405,7 +1521,7 @@ void rend_SetTextureType(texture_type state) {
    if (state == gpu_state.cur_texture_type)
      return; // No redundant state setting
  
@@ -850,7 +1112,7 @@ index a2dbffa..95f9640 100644
    OpenGL_sets_this_frame[3]++;
  
    switch (state) {
-@@ -1431,6 +1523,7 @@ void rend_SetTextureType(texture_type state) {
+@@ -1431,6 +1547,7 @@ void rend_SetTextureType(texture_type state) {
  
  void rend_StartFrame(int x1, int y1, int x2, int y2, int clear_flags) {
    if (clear_flags & RF_CLEAR_ZBUFFER) {
@@ -858,7 +1120,7 @@ index a2dbffa..95f9640 100644
      dglClear(GL_DEPTH_BUFFER_BIT);
    }
    gpu_state.clip_x1 = x1;
-@@ -1439,6 +1532,34 @@ void rend_StartFrame(int x1, int y1, int x2, int y2, int clear_flags) {
+@@ -1439,6 +1556,34 @@ void rend_StartFrame(int x1, int y1, int x2, int y2, int clear_flags) {
    gpu_state.clip_y2 = y2;
  }
  
@@ -893,7 +1155,7 @@ index a2dbffa..95f9640 100644
  // Flips the screen
  void rend_Flip() {
  #ifndef RELEASE
-@@ -1456,6 +1577,9 @@ void rend_Flip() {
+@@ -1456,6 +1601,9 @@ void rend_Flip() {
    }
  #endif
  
@@ -903,7 +1165,7 @@ index a2dbffa..95f9640 100644
    gpu_last_frame_polys_drawn = OpenGL_polys_drawn;
    gpu_last_frame_verts_processed = OpenGL_verts_processed;
    gpu_last_uploaded = OpenGL_uploads;
-@@ -1481,12 +1605,22 @@ void rend_Flip() {
+@@ -1481,20 +1629,42 @@ void rend_Flip() {
      const int centeredX = (w - scaledWidth) / 2;
      const int centeredY = (h - scaledHeight) / 2;
  
@@ -931,8 +1193,21 @@ index a2dbffa..95f9640 100644
 +    }
    }
  
-   SDL_GL_SwapWindow(GSDLWindow);
-@@ -1494,7 +1628,7 @@ void rend_Flip() {
+-  SDL_GL_SwapWindow(GSDLWindow);
++  static int errors = 0;
++  if (errors < 5) {
++    // Problems here usually mean a black screen, so say so
++    const GLenum error = dglGetError();
++    if (error != GL_NO_ERROR) {
++      LOG_ERROR.printf("OpenGL: error 0x%x while drawing the frame", error);
++      errors++;
++    }
++  }
++  if (!SDL_GL_SwapWindow(GSDLWindow) && errors < 5) {
++    LOG_ERROR.printf("OpenGL: showing the frame failed: %s", SDL_GetError());
++    errors++;
++  }
+ 
    // go back to drawing on the FBO until we want to blit to the window framebuffer again.
    if (GOpenGLFBO != 0) {
      dglBindFramebuffer(GL_FRAMEBUFFER, GOpenGLFBO);
@@ -941,7 +1216,7 @@ index a2dbffa..95f9640 100644
      dglScissor(0, 0, GOpenGLFBOWidth, GOpenGLFBOHeight);
    }
  }
-@@ -1511,12 +1645,7 @@ void rend_SetZBufferState(int8_t state) {
+@@ -1511,12 +1681,7 @@ void rend_SetZBufferState(int8_t state) {
  
    //	mprintf(0,"OPENGL: Setting zbuffer state to %d.\n",state);
  
@@ -955,7 +1230,7 @@ index a2dbffa..95f9640 100644
  
    CHECK_ERROR(14)
  }
-@@ -1527,13 +1656,18 @@ void rend_ClearScreen(ddgr_color color) {
+@@ -1527,13 +1692,18 @@ void rend_ClearScreen(ddgr_color color) {
    int g = (color >> 8 & 0xFF);
    int b = (color & 0xFF);
  
@@ -976,7 +1251,7 @@ index a2dbffa..95f9640 100644
  
  // Clears the zbuffer for the screen
  void rend_ResetCache() {
-@@ -1553,9 +1687,11 @@ void rend_FillRect(ddgr_color color, int x1, int y1, int x2, int y2) {
+@@ -1553,9 +1723,11 @@ void rend_FillRect(ddgr_color color, int x1, int y1, int x2, int y2) {
    x1 += gpu_state.clip_x1;
    y1 += gpu_state.clip_y1;
  
@@ -989,7 +1264,7 @@ index a2dbffa..95f9640 100644
    dglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
  
    width = gpu_state.clip_x2 - gpu_state.clip_x1;
-@@ -1574,7 +1710,7 @@ void rend_SetPixel(ddgr_color color, int x, int y) {
+@@ -1574,7 +1746,7 @@ void rend_SetPixel(ddgr_color color, int x, int y) {
        {GR_COLOR_RED(color) / 255.0f, GR_COLOR_GREEN(color) / 255.0f, GR_COLOR_BLUE(color) / 255.0f, 1},
        {},
        {}};
@@ -998,7 +1273,7 @@ index a2dbffa..95f9640 100644
  }
  
  // Sets a pixel on the display
-@@ -1611,7 +1747,7 @@ void rend_DrawLine(int x1, int y1, int x2, int y2) {
+@@ -1611,7 +1783,7 @@ void rend_DrawLine(int x1, int y1, int x2, int y2) {
        PosColorUV2Vertex{
            {static_cast<float>(x2 + gpu_state.clip_x1), static_cast<float>(y2 + gpu_state.clip_y1), 0}, color, {}, {}}};
  
@@ -1007,7 +1282,7 @@ index a2dbffa..95f9640 100644
  
    rend_SetAlphaType(atype);
    rend_SetLighting(ltype);
-@@ -1625,26 +1761,22 @@ void rend_SetAlphaType(int8_t atype) {
+@@ -1625,26 +1797,22 @@ void rend_SetAlphaType(int8_t atype) {
    if (atype == gpu_state.cur_alpha_type)
      return; // don't set it redundantly
  
@@ -1042,7 +1317,7 @@ index a2dbffa..95f9640 100644
      break;
    case AT_CONSTANT:
    case AT_CONSTANT_TEXTURE:
-@@ -1652,17 +1784,17 @@ void rend_SetAlphaType(int8_t atype) {
+@@ -1652,17 +1820,17 @@ void rend_SetAlphaType(int8_t atype) {
    case AT_CONSTANT_TEXTURE_VERTEX:
    case AT_CONSTANT_VERTEX:
    case AT_TEXTURE_VERTEX:
@@ -1063,7 +1338,7 @@ index a2dbffa..95f9640 100644
      break;
    case AT_SPECULAR:
      break;
-@@ -1689,7 +1821,7 @@ void rend_DrawSpecialLine(g3Point *p0, g3Point *p1) {
+@@ -1689,7 +1857,7 @@ void rend_DrawSpecialLine(g3Point *p0, g3Point *p1) {
                               {}};
    });
  
@@ -1072,7 +1347,7 @@ index a2dbffa..95f9640 100644
  }
  
  // Takes a screenshot of the current frame and puts it into the handle passed
-@@ -1736,11 +1868,7 @@ void rend_Screenshot(int bm_handle) {
+@@ -1736,11 +1904,7 @@ void rend_Screenshot(int bm_handle) {
  // Enables/disables writes the depth buffer
  void rend_SetZBufferWriteMask(int state) {
    OpenGL_sets_this_frame[5]++;
@@ -1085,7 +1360,79 @@ index a2dbffa..95f9640 100644
  }
  
  int rend_ReInit() {
-@@ -1793,12 +1921,7 @@ void rend_CloseOpenGLWindow() {
+@@ -1763,6 +1927,71 @@ void rend_CopyBitmapToFramebuffer(int bm_handle, int x, int y) {
+   rend_DrawChunkedBitmap(&opengl_Chunked_bitmap, 0, 0, 255);
+ }
+ 
++// With OpenGL ES (that is, on slow machines) movies go into a texture of their own size. Going through a game
++// bitmap means converting and uploading 1024 x 1024 pixels for every frame, which can take longer than the frame
++// lasts; the sound, which comes with the frames, then stutters as well.
++bool rend_DrawMovieFrame(const uint8_t *pixels, int width, int height, bool hicolor, const uint16_t *palette, int x,
++                         int y) {
++  if (!OpenGL_ES || width <= 0 || height <= 0 || width > 2048 || height > 2048) {
++    return false;
++  }
++
++  uint16_t *out = opengl_packed_Upload_data;
++  if (hicolor) {
++    // The movie decoder's pixels are in the machine's byte order, and aligned
++    auto const *in = reinterpret_cast<const uint16_t *>(pixels);
++    for (int i = 0; i < width * height; i++) {
++      out[i] = opengl_packed_Translate_table[in[i] | OPAQUE_FLAG];
++    }
++  } else {
++    uint16_t colors[256];
++    for (int i = 0; i < 256; i++) {
++      colors[i] = opengl_packed_Translate_table[palette[i] | OPAQUE_FLAG];
++    }
++    for (int i = 0; i < width * height; i++) {
++      out[i] = colors[pixels[i]];
++    }
++  }
++
++  // Take turns between a few textures: the GPU can still be drawing with the last one
++  if (OpenGL_movie_width != width || OpenGL_movie_height != height) {
++    OpenGL_movie_width = width;
++    OpenGL_movie_height = height;
++    for (GLuint &texture : OpenGL_movie_textures) {
++      if (texture == 0) {
++        texture = opengl_MakeTextureObject(0);
++      } else {
++        opengl_ActiveTexture(0);
++        dglBindTexture(GL_TEXTURE_2D, texture);
++      }
++      dglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++      dglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++      dglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, nullptr);
++    }
++  }
++  OpenGL_movie_next = (OpenGL_movie_next + 1) % std::size(OpenGL_movie_textures);
++  opengl_ActiveTexture(0);
++  dglBindTexture(GL_TEXTURE_2D, OpenGL_movie_textures[OpenGL_movie_next]);
++  dglPixelStorei(GL_UNPACK_ALIGNMENT, 2);
++  dglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, out);
++  OpenGL_last_bound[0] = OpenGL_movie_textures[OpenGL_movie_next];
++  OpenGL_uploads++;
++
++  g3_RefreshTransforms(true);
++  rend_SetAlphaType(AT_ALWAYS);
++  rend_SetTextureType(TT_LINEAR);
++  float const left = x + gpu_state.clip_x1, top = y + gpu_state.clip_y1;
++  PosColorUVVertex const quad[4] = {{vector{left, top, 0}, {1, 1, 1, 1}, {0, 0, 0, 1}},
++                                    {vector{left + width, top, 0}, {1, 1, 1, 1}, {1, 0, 0, 1}},
++                                    {vector{left + width, top + height, 0}, {1, 1, 1, 1}, {1, 1, 0, 1}},
++                                    {vector{left, top + height, 0}, {1, 1, 1, 1}, {0, 1, 0, 1}}};
++  gRenderer->setTextureEnabled(1, false);
++  gRenderer->draw(GL_TRIANGLE_FAN, quad, 4);
++  OpenGL_polys_drawn++;
++  OpenGL_verts_processed += 4;
++  return true;
++}
++
+ // Gets a renderer ready for a framebuffer copy, or stops a framebuffer copy
+ void rend_SetFrameBufferCopyState(bool state) {
+   if (state) {
+@@ -1793,12 +2022,7 @@ void rend_CloseOpenGLWindow() {
  // Sets the hardware bias level for coplanar polygons
  // This helps reduce z buffer artifacts
  void rend_SetCoplanarPolygonOffset(float factor) {
@@ -1099,7 +1446,7 @@ index a2dbffa..95f9640 100644
  }
  
  // returns the direct draw object
-@@ -1816,12 +1939,12 @@ void rend_TransformSetToPassthru() {
+@@ -1816,12 +2040,12 @@ void rend_TransformSetToPassthru() {
    gRenderer->setTransform(glm::mat4x4{1}, glm::mat4x4{1}, glm::ortho<float>(0, width, height, 0, 0, 1));
  
    // Viewport

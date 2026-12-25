@@ -1,0 +1,140 @@
+From c492fa3428cbe7408896b16e4eda09bfdb61c36b Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Fri, 25 Dec 2026 07:58:17 -0700
+Subject: [PATCH 4/4] Movies: fix decoding on ARM, sound glitches and slow
+ playback
+
+- The 16-bit decoder read motion vectors as plain char, which is unsigned on
+  Linux for ARM: blocks moved from the left or from above came from the wrong
+  place. Also build everything with -fsigned-char, so that ARM behaves as x86.
+- Compressed sound: the predictors are the first sample of each channel. They
+  were left out, and two bytes past the end of the block decoded instead, for
+  a click in every frame.
+- Uncompressed sound: the size was read from the channel mask, and the data
+  copied from the address of the pointer.
+- Silence: the zeros went into the input, and uninitialized memory was played.
+- Leave out the picture of frames that come more than a frame late, so that
+  a slow machine still gets the sound in time.
+---
+ CMakeLists.txt       |  1 +
+ libmve/decoder16.cpp |  4 ++--
+ libmve/mve_audio.cpp | 16 ++++++++++------
+ libmve/mveplay.cpp   | 25 ++++++++++++++++++++-----
+ 4 files changed, 33 insertions(+), 13 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fb09a02..63aae4e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -191,6 +191,7 @@ install(
+ 
+ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+   add_compile_options("-Wno-multichar;-Wall")
++  add_compile_options(-fsigned-char)  # as on x86; plain char is unsigned on Linux for ARM
+ endif()
+ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+   # Warn when a VA_SENTINEL argument list ends with NULL instead of nullptr
+diff --git a/libmve/decoder16.cpp b/libmve/decoder16.cpp
+index bae88c6..6778de0 100644
+--- a/libmve/decoder16.cpp
++++ b/libmve/decoder16.cpp
+@@ -342,8 +342,8 @@ static void dispatchDecoder16(unsigned short **pFrame, unsigned char codeType, u
+     --*pDataRemain;
+     break;
+   case 0x5:
+-    x = (char)*(*pData)++;
+-    y = (char)*(*pData)++;
++    x = (signed char)*(*pData)++;
++    y = (signed char)*(*pData)++;
+     copyFrame(*pFrame, *pFrame + (backBuf2 - backBuf1) + x + y * g_width);
+     *pDataRemain -= 2;
+     break;
+diff --git a/libmve/mve_audio.cpp b/libmve/mve_audio.cpp
+index c4acd4d..186c6f8 100644
+--- a/libmve/mve_audio.cpp
++++ b/libmve/mve_audio.cpp
+@@ -66,18 +66,22 @@ void mveaudio_process(char *buffer, unsigned char *data, int sample_size, bool i
+     int nCurOffsets[2];
+ 
+     data += 4;
+-    int samples = getWord(&data) / sample_size;
++    int samples = static_cast<uint16_t>(getWord(&data)) / sample_size;
+     // Fill predictors
+     nCurOffsets[0] = getWord(&data);
+     nCurOffsets[1] = getWord(&data);
+ 
+-    for (int i = 0; i < samples; i++) {
+-      nCurOffsets[i & 1] = std::clamp(nCurOffsets[i & 1] + audio_exp_table[data[i]], -32768, 32767);
++    // They are the first sample of each channel, and the data goes on from there
++    for (int i = 0; i < std::min(samples, 2); i++) {
++      memcpy(buffer + i * sample_size, &nCurOffsets[i], sample_size);
++    }
++    for (int i = 2; i < samples; i++) {
++      nCurOffsets[i & 1] = std::clamp(nCurOffsets[i & 1] + audio_exp_table[data[i - 2]], -32768, 32767);
+       memcpy(buffer + i * sample_size, &nCurOffsets[i & 1], sample_size);
+     }
+   } else {
+-    data += 2;
+-    int size = getWord(&data);
+-    memcpy(buffer, &data, size);
++    data += 4;
++    int size = static_cast<uint16_t>(getWord(&data));
++    memcpy(buffer, data, size);
+   }
+ }
+diff --git a/libmve/mveplay.cpp b/libmve/mveplay.cpp
+index 42c3d74..738c4f4 100644
+--- a/libmve/mveplay.cpp
++++ b/libmve/mveplay.cpp
+@@ -144,6 +144,19 @@ static float mve_audio_volume = 1.0f;
+ static int mve_audio_enabled = 0;
+ #endif
+ 
++// More than a frame behind schedule? Then the picture is better left out than the sound that comes with the next
++// frames late. Some of them are shown all the same.
++static bool skip_late_frame() {
++  static int skipped = 0;
++  if (timer_started && micro_frame_delay > 0 && skipped < 3 &&
++      timer_getmicroseconds() > timer_expire + micro_frame_delay) {
++    skipped++;
++    return true;
++  }
++  skipped = 0;
++  return false;
++}
++
+ static void do_timer_wait() {
+   uint64_t ts;
+   uint64_t tv;
+@@ -210,12 +223,12 @@ static int audio_data_handler(unsigned char major, unsigned char minor, unsigned
+     int chan = get_ushort(data + 2);
+     int size = get_ushort(data + 4);
+     if (chan & selected_chan) {
+-      void *buf = malloc(size);
++      void *buf = calloc(size, 1);
+       if (major == MVE_OPCODE_AUDIOFRAMEDATA) {
+         mveaudio_process((char *)buf, data, snd_ds->GetSampleSize(), snd_ds->IsCompressed());
+       } else {
+-        // SILENCE, MORTALS!
+-        memset(data, 0, size);
++        // SILENCE, MORTALS! 8-bit samples are unsigned
++        memset(buf, snd_ds->GetSampleSize() == 1 ? 0x80 : 0, size);
+       }
+       snd_ds->FillBuffer((char *)buf, size);
+       free(buf);
+@@ -293,8 +306,10 @@ static int display_video_handler(unsigned char major, unsigned char minor, unsig
+   if (g_destY == -1) // center it
+     g_destY = (g_screenHeight - g_height) >> 1;
+ 
+-  mve_showframe((unsigned char *)g_vBackBuf1, g_width, g_height, 0, 0, g_width, g_height, g_destX, g_destY,
+-                g_truecolor);
++  if (!skip_late_frame()) {
++    mve_showframe((unsigned char *)g_vBackBuf1, g_width, g_height, 0, 0, g_width, g_height, g_destX, g_destY,
++                  g_truecolor);
++  }
+ 
+   g_frameUpdated = 1;
+ 
+-- 
+2.43.0
+

@@ -1,27 +1,27 @@
-From cd829abaf649413eb40f5b64188667be57692541 Mon Sep 17 00:00:00 2001
+From 26ea63c258436f1b2ccfad83ef82b9d3932dcf69 Mon Sep 17 00:00:00 2001
 From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
 Date: Fri, 25 Dec 2026 06:09:42 -0700
-Subject: [PATCH 2/3] Optionally play sound through OpenAL Soft
+Subject: [PATCH 2/4] Optionally play sound through OpenAL Soft
 
 With D3_AUDIO_OPENAL=1 in the environment, game and movie sound go through
 OpenAL Soft, which pulls from the same SDL audio streams, instead of an SDL
 audio device. SDL's ALSA output underruns on slow single-core machines where
 OpenAL Soft with a few more periods plays cleanly.
 ---
- lib/openal_output.h    | 205 +++++++++++++++++++++++++++++++++++++++++
+ lib/openal_output.h    | 216 +++++++++++++++++++++++++++++++++++++++++
  libmve/movie_sound.cpp |  27 +++++-
  libmve/movie_sound.h   |   2 +
  sndlib/sdlsound.cpp    |  33 +++++--
  sndlib/sdlsound.h      |   4 +
- 5 files changed, 258 insertions(+), 13 deletions(-)
+ 5 files changed, 269 insertions(+), 13 deletions(-)
  create mode 100644 lib/openal_output.h
 
 diff --git a/lib/openal_output.h b/lib/openal_output.h
 new file mode 100644
-index 0000000..b4fd107
+index 0000000..73b4ff2
 --- /dev/null
 +++ b/lib/openal_output.h
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,216 @@
 +/*
 +* Descent 3
 +* Copyright (C) 2026 Descent Developers
@@ -68,7 +68,9 @@ index 0000000..b4fd107
 +  }
 +
 +  /// Creates the stream and what plays it, paused. Returns nullptr if OpenAL isn't available.
-+  static std::unique_ptr<OpenALOutput> Open(SDL_AudioSpec const &spec) {
++  /// If data is put into the stream bit by bit, reserve_ms is how much must be waiting before it plays, at the start
++  /// and after having run dry. Without it, a source that is just too slow gets a small gap in every period.
++  static std::unique_ptr<OpenALOutput> Open(SDL_AudioSpec const &spec, int reserve_ms = 0) {
 +    auto library = Library::Get();
 +    if (!library) {
 +      return nullptr;
@@ -80,10 +82,12 @@ index 0000000..b4fd107
 +      return nullptr;
 +    }
 +    std::unique_ptr<OpenALOutput> self{new OpenALOutput(std::move(library), stream)};
++    self->reserve_ = spec.freq * reserve_ms / 1000 * spec.channels * 2;
++    self->waiting_ = reserve_ms > 0;
 +    int const format = spec.channels == 1 ? 0x1101 : 0x1103; // AL_FORMAT_MONO16, AL_FORMAT_STEREO16
 +    Library &al = *self->library_;
 +    al.GenBuffers(1, &self->buffer_);
-+    al.BufferCallback(self->buffer_, format, spec.freq, Fill, stream);
++    al.BufferCallback(self->buffer_, format, spec.freq, Fill, self.get());
 +    al.GenSources(1, &self->source_);
 +    al.Sourcei(self->source_, 0x1009 /* AL_BUFFER */, static_cast<int>(self->buffer_));
 +    if (al.GetError() != 0) {
@@ -212,8 +216,13 @@ index 0000000..b4fd107
 +
 +  // Runs in OpenAL's mixer thread
 +  static int Fill(void *user, void *data, int bytes) {
-+    int const got = std::max(SDL_GetAudioStreamData(static_cast<SDL_AudioStream *>(user), data, bytes), 0);
++    auto *self = static_cast<OpenALOutput *>(user);
++    if (self->waiting_ && SDL_GetAudioStreamAvailable(self->stream_) >= self->reserve_) {
++      self->waiting_ = false;
++    }
++    int const got = self->waiting_ ? 0 : std::max(SDL_GetAudioStreamData(self->stream_, data, bytes), 0);
 +    if (got < bytes) {
++      self->waiting_ = self->reserve_ > 0;
 +      // Returning less would end the source for good
 +      std::memset(static_cast<char *>(data) + got, 0, bytes - got);
 +    }
@@ -224,11 +233,13 @@ index 0000000..b4fd107
 +  SDL_AudioStream *stream_;
 +  unsigned buffer_{};
 +  unsigned source_{};
++  int reserve_{}; // bytes
++  bool waiting_{}; // for the reserve to fill up; only used by the mixer thread once playing
 +};
 +
 +} // namespace D3
 diff --git a/libmve/movie_sound.cpp b/libmve/movie_sound.cpp
-index 66349c5..d69592b 100644
+index 66349c5..eec21f9 100644
 --- a/libmve/movie_sound.cpp
 +++ b/libmve/movie_sound.cpp
 @@ -26,13 +26,20 @@ MovieSoundDevice::MovieSoundDevice(int sample_rate, uint16_t sample_size, uint8_
@@ -237,7 +248,7 @@ index 66349c5..d69592b 100644
  
 -  this->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
 +  if (OpenALOutput::Wanted()) {
-+    m_openal = OpenALOutput::Open(spec);
++    m_openal = OpenALOutput::Open(spec, 100); // the sound comes in frame by frame
 +  }
 +  if (m_openal) {
 +    this->stream = m_openal->Stream();
