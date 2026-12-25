@@ -161,6 +161,14 @@ if [ "${Q3:-no}" = yes ]; then
   install -d -m 0755 "$R/root/.q3a/baseq3"
   echo "   Quake 3: /opt/ioquake3 (game data goes in /root/.q3a/baseq3/)"
 fi
+# Descent 3 (scripts/build-d3.sh): /opt/descent3; the game data is copied to the card by hand.
+if [ "${D3:-no}" = yes ]; then
+  [ "${SGX:-no}" = yes ] || { echo "D3=yes needs SGX=yes (the game runs on the GPU)" >&2; exit 1; }
+  [ -f "$OUT/d3/descent3-armhf.tar.gz" ] || { echo "Missing $OUT/d3/descent3-armhf.tar.gz: run scripts/build-d3.sh (or set D3=no in configs/card.conf)" >&2; exit 1; }
+  tar -xzf "$OUT/d3/descent3-armhf.tar.gz" -C "$R" --no-overwrite-dir
+  install -d -m 0755 "$R/root/descent3"
+  echo "   Descent 3: /opt/descent3 (game data goes in /root/descent3/)"
+fi
 # /usr/local/lib first (configs/rootfs-overlay/etc/ld.so.conf.d/00-usr-local.conf).
 chroot "$R" ldconfig
 depmod -b "$R" "$RELEASE"

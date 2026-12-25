@@ -1,4 +1,4 @@
-From 1d62d89b3a1e8cdb9772f27da926764ce4235790 Mon Sep 17 00:00:00 2001
+From a2ded13ee6550985da268faf1ca9ecb815a50eaa Mon Sep 17 00:00:00 2001
 From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
 Date: Fri, 25 Dec 2026 06:09:42 -0700
 Subject: [PATCH 3/4] ARM: run VFP in flush-to-zero, default NaN mode

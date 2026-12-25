@@ -24,9 +24,11 @@ SGX=no
 if [ -f "$X/pvrsrvkm.ko" ] && [ -f "$X/sgx-userspace.tar.gz" ]; then SGX=yes; fi
 Q3=no
 if [ $SGX = yes ] && [ -f "$REPO/out/q3/ioquake3-armhf.tar.gz" ]; then Q3=yes; fi
+D3=no
+if [ $SGX = yes ] && [ -f "$REPO/out/d3/descent3-armhf.tar.gz" ]; then D3=yes; fi
 
 T=/tmp/update-card
-echo "== Copying to $BOARD:$T (kernel $RELEASE, SGX: $SGX, Quake 3: $Q3)"
+echo "== Copying to $BOARD:$T (kernel $RELEASE, SGX: $SGX, Quake 3: $Q3, Descent 3: $D3)"
 ssh "$BOARD" "rm -rf $T && mkdir -p $T/boot"
 scp -q "$L/boot/zImage" "$L"/boot/*.dtb "$BOARD:$T/boot/"
 scp -q "$L/modules.tar.gz" "$L/config" "$BOARD:$T/"
@@ -36,8 +38,12 @@ if [ $SGX = yes ]; then
     "$REPO/configs/rootfs-overlay/etc/ld.so.conf.d/00-usr-local.conf" "$BOARD:$T/"
 fi
 [ $Q3 = yes ] && scp -q "$REPO/out/q3/ioquake3-armhf.tar.gz" "$BOARD:$T/"
+if [ $D3 = yes ]; then
+  scp -q "$REPO/out/d3/descent3-armhf.tar.gz" \
+    "$REPO/configs/rootfs-overlay/usr/local/sbin/overo-grow-root" "$BOARD:$T/"
+fi
 
-ssh "$BOARD" RELEASE="$RELEASE" SGX=$SGX Q3=$Q3 T=$T sh -s <<'REMOTE'
+ssh "$BOARD" RELEASE="$RELEASE" SGX=$SGX Q3=$Q3 D3=$D3 T=$T sh -s <<'REMOTE'
 set -eu
 F=/boot/firmware
 echo "== Boot partition ($F)"
@@ -71,6 +77,14 @@ if [ "$Q3" = yes ]; then
   tar -xzf $T/ioquake3-armhf.tar.gz -C / --no-overwrite-dir
   mkdir -p /root/.q3a/baseq3
   DEBIAN_FRONTEND=noninteractive apt-get install -y -q libsdl2-2.0-0 libopenal1 > /dev/null
+  ldconfig
+fi
+if [ "$D3" = yes ]; then
+  echo "== Descent 3 (/opt/descent3)"
+  tar -xzf $T/descent3-armhf.tar.gz -C / --no-overwrite-dir
+  mkdir -p /root/descent3
+  install -m 0755 $T/overo-grow-root /usr/local/sbin/overo-grow-root
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q libsdl3-0 libcpp-httplib0.18 libopenal1 fdisk > /dev/null
   ldconfig
 fi
 depmod -a "$RELEASE"

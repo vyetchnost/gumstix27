@@ -4,7 +4,7 @@ A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bl
 on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
 U-Boot 2027.01, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
-## Where it stands (2026-12-23)
+## Where it stands (2026-12-25)
 
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
 |---|---|---|
@@ -38,11 +38,12 @@ the SD card before NAND, so the new stack boots entirely from the card.
 | `scripts/build-linux.sh` | Build zImage, device trees and modules in Docker |
 | `scripts/build-sgx.sh` | Build the GPU stack (TI's SGX kernel module and userspace, TI's Mesa, kmscube; `configs/sgx.version`) |
 | `scripts/build-q3.sh` | Build Quake 3 (ioquake3 + gl4es on the GPU; `configs/q3.version`); game data not included |
+| `scripts/build-d3.sh` | Build Descent 3 (open source engine with an OpenGL ES 2.0 renderer; `configs/d3.version`, `patches/d3/`); game data not included |
 | `scripts/build-card.sh` | Build a bootable Debian SD card image, `out/overo-trixie.img` |
-| `scripts/update-card.sh` | Update a running card over SSH from `out/` (kernel, and the GPU stack if built) |
+| `scripts/update-card.sh` | Update a running card over SSH from `out/` (kernel, and the GPU stack and games if built) |
 | `scripts/mksdimg.sh` | Make an SD card image from the 2012 stock Ångström release |
 | `configs/` | Kernel config fragment, card settings, files added to the root filesystem |
-| `patches/` | Our U-Boot and Linux patches |
+| `patches/` | Our U-Boot, Linux, GPU stack and game patches |
 | `docker/` | Build environments (Ubuntu 24.04 + GCC 13 cross toolchain; Debian trixie for the rootfs and for Mesa) |
 
 The kernel source, its build tree and modules live on a separate **case-sensitive APFS volume**
@@ -57,6 +58,7 @@ scripts/get-linux.sh         # once, or after changing LINUX_TAG or patches
 scripts/build-linux.sh       # out/linux/boot/zImage, *.dtb, modules.tar.gz
 scripts/build-sgx.sh         # out/sgx/: GPU module and userspace (after build-linux.sh; SGX=yes)
 scripts/build-q3.sh          # out/q3/: Quake 3 for /opt/ioquake3 (Q3=yes)
+scripts/build-d3.sh          # out/d3/: Descent 3 for /opt/descent3 (D3=yes; replaces out/d3/)
 scripts/build-card.sh        # out/overo-trixie.img (Debian base cached in out/cache/)
 
 # or, to update the card that's in the board instead of writing a new one:
@@ -171,6 +173,14 @@ from [ioquake3.org's patch data](https://ioquake3.org/?p=42) after agreeing to i
 `/root/.q3a/baseq3/`, plug a keyboard and mouse into the HOST port hub, and run
 `/opt/ioquake3/q3` from SSH. Console commands start with `/` (`/cg_drawFPS 1`); without it
 they're chat. Benchmark: `/opt/ioquake3/q3 +set timedemo 1 +demo four`.
+
+**Descent 3.** With `D3=yes` the engine is in `/opt/descent3`; the game data isn't in the repo.
+It takes about 800 MB, more than a 2 GB card image has free, so first grow the root filesystem
+on the running board: `overo-grow-root` (to the end of the card) or `overo-grow-root 4G`. Then
+copy the `.hog` files, `missions/` and `movies/` from an installed game to `/root/descent3/`,
+plug a keyboard and mouse into the HOST port hub, and run `/opt/descent3/d3` from SSH
+(`-nointro` skips the movie, `-glstats` prints frame rates). Pilots, saved games and settings
+go to `~/.local/share/Outrage Entertainment/Descent 3/`.
 
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
@@ -1116,6 +1126,51 @@ trixie cross-build image) into `out/q3/`; `Q3=yes` puts it on the card as `/opt/
 SDL2 pulls in Debian's `libgbm1`, which would shadow our Mesa's in `/usr/local/lib`, so
 `/etc/ld.so.conf.d/00-usr-local.conf` puts `/usr/local/lib` first.
 
+### 2026-12-25: Descent 3
+
+A Christmas project: Descent 3 from the Loki CDs, with the engine that was open-sourced in 2024
+([DescentDevelopers/Descent3](https://github.com/DescentDevelopers/Descent3), pinned in
+`configs/d3.version`). The game's data needed room, so `overo-grow-root` grows the root
+partition and filesystem while the board runs from them.
+
+**The renderer.** The engine asks for desktop OpenGL 3.2, sends one draw call per polygon, and
+does fog and gamma (`pow()`) for every pixel. The SGX530 has OpenGL ES 2.0 and little fill
+rate, so [`patches/d3/0001`](../patches/d3/0001-Add-an-OpenGL-ES-2.0-renderer-gles.patch) adds
+a second backend (`-gles`): polygons with the same state go into one draw call, there is a
+small shader for each combination of textures and fog, fog is computed per vertex, and gamma is
+worked into the textures and vertex colours beforehand. Sound goes through OpenAL Soft (`0002`),
+as with Quake 3, and the VFP runs in its fast mode (`0003`).
+
+It built, started, played sound, and drew only white outlines and a red loading bar. What it
+took from there:
+
+- **Every texture was black.** Wrong guesses first: a gamma of 0 (it was 1.50) and a texture
+  format the SGX can't handle (a probe with 40 combinations passed). A test scene on the
+  board showed textures reading as all zeros, alpha too, while an "incomplete" texture would
+  be opaque black. A trace of the GL calls had the answer: the driver's texture names start at
+  `0x11171`, and the engine kept them in 16 bits. `0x222e2` became `0x22e2`, a new and
+  empty texture. Desktop drivers count from 1, so it never showed. Multiplying the names by
+  `0x11171` with a software GPU reproduced the board's wrong colours exactly.
+- **Black patches in movies.** The 16-bit movie decoder read motion vectors as plain `char`,
+  which is signed on x86 and unsigned on Linux for ARM, so blocks copied from the left or from
+  above came from the wrong place (`0004`). Everything is built with `-fsigned-char` now.
+- **Movie sound, first the decoder.** Each block lost its first two samples and decoded two
+  bytes past its end; uncompressed sound and silence were broken as well (`0004`).
+- **Movie sound, then a warble.** Our own bug. OpenAL Soft's wave writer (`drivers = wave` in
+  `alsoft.conf`) recorded it, so it wasn't the sound card running dry. Against ffmpeg's
+  decoding of the same movie, the recording had no gaps, but skipped 24 samples every 1024. MVE
+  movies carry a "start sound" command in every frame. SDL ignores the repeats; OpenAL starts
+  a playing source over and drops what it had read ahead. Starting it only when it isn't
+  playing cured it.
+
+The movies now play at their full 30 fps with clean sound, and the game plays well: in a minute
+of the first level at 640×480 (`-glstats`, averages over 5 s) **20–36 fps, 27 on average**, with
+370–730 polygons a frame in 55–140 draw calls. The menus stay at 19.5 fps whether they draw 440
+or 1,270 polygons, so something other than the polygon count holds them there.
+
+`scripts/build-d3.sh` builds it in the trixie cross-build image into `out/d3/`; `D3=yes` puts it
+on the card as `/opt/descent3`.
+
 ## Debugging notes worth keeping
 
 - **Two numberings for the SD/MMC controllers.** TI's documentation, the hwmod names and the
@@ -1141,6 +1196,11 @@ SDL2 pulls in Debian's `libgbm1`, which would shadow our Mesa's in `/usr/local/l
   discipline. Without `-n` it forks, and systemd needs `Type=forking`.
 - **hciattach's "Device setup complete"** is printed through buffered stdout, so under systemd
   it may not reach the journal. Check `hciconfig hci0` for a non-zero address instead.
+- **Hearing whether bad sound is made or played badly**: OpenAL Soft with `drivers = wave` and
+  `[wave] file = …` in its config records what a program plays. If the recording is clean, look
+  at the sound card and CPU load; if not, at the program.
+- **Porting x86 code**: plain `char` is unsigned on Linux for ARM (`-fsigned-char` makes it
+  signed), and GL object names can be any 32-bit number.
 - `head -2 /sys/kernel/debug/mmc1/regs` shows whether the WiFi controller polls or uses interrupts.
 
 ## Completed
@@ -1163,6 +1223,8 @@ SDL2 pulls in Debian's `libgbm1`, which would shadow our Mesa's in `/usr/local/l
       display; 110 MHz, kmscube 50 fps at 720p (2026-12-23).
 - [x] Quake III Arena: ioquake3 + gl4es on the SGX530, 24.6 fps at 640×480, sound through
       OpenAL (2026-12-23).
+- [x] Descent 3: engine with our OpenGL ES 2.0 renderer on the SGX530, 27 fps on average in
+      the first level at 640×480; movies and sound (2026-12-25).
 - [x] U-Boot 2027: 512 MiB detected, NAND reads match the backup, USB host with storage and
       keyboard (2026-12-22).
 - [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.
@@ -1193,6 +1255,11 @@ SDL2 pulls in Debian's `libgbm1`, which would shadow our Mesa's in `/usr/local/l
       uses software Hamming ECC; Linux 6.18 uses BCH8).
 - [ ] Possible: drop the `xloader/u-boot.bin` variant (only for the 2011 X-Loader in NAND,
       which the boot ROM never reaches while a card has `MLO`).
+- [ ] Descent 3: a joystick on the HOST port hub (the kernel has the generic USB HID driver, not
+      `xpad` for Xbox-type controllers).
+- [ ] Possible, Descent 3: what limits the frame rate (20–36 fps in the first level).
+- [ ] Descent 3: offer the fixes upstream: 32-bit texture names, the movie decoder and movie
+      sound (`patches/d3/0004`), perhaps the OpenGL ES 2.0 renderer.
 - [ ] SGX530: glmark2-es2-drm for a broader benchmark; the GPU under load with the CPU
       temperature watched; whether TI's Mesa catches up with the V2 userspace (`configs/sgx.version`).
 - [ ] SGX530, open route: the kernel side is readable source already; the closed part is the
