@@ -1,0 +1,7 @@
+# Descent 3 on the Overo (read by scripts/build-d3.sh): the open source engine, pinned to a
+# commit; the branch is where that commit is fetched from. Built with patches/d3/*.patch: an
+# OpenGL ES 2.0 renderer for the SGX530, sound through OpenAL Soft, fast VFP on the Cortex-A8.
+# The game data (d3.hog, missions/, movies/) is not in the repo.
+D3_REPO=https://github.com/DescentDevelopers/Descent3.git
+D3_BRANCH=main
+D3_REV=f139fddff5cf50868c882b8e3c2f081419a5bfc7

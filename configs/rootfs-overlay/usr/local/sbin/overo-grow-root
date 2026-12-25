@@ -1,0 +1,45 @@
+#!/bin/sh
+# Grow the root partition and its ext4 filesystem in place, while running from it.
+#
+#   overo-grow-root          to the end of the card
+#   overo-grow-root 4G       to 4 GiB
+#
+# Only ever grows. The start of the partition doesn't move and nothing is copied; the old
+# partition table is kept in /root/partition-table.<date>. Needs sfdisk (Debian package fdisk).
+set -eu
+SIZE=${1:-+}
+command -v sfdisk > /dev/null || { echo "sfdisk is missing: apt install fdisk" >&2; exit 1; }
+command -v resize2fs > /dev/null || { echo "resize2fs is missing: apt install e2fsprogs" >&2; exit 1; }
+
+PART=$(findmnt -n -o SOURCE "${GROW_MOUNT:-/}")
+PART=$(readlink -f "$PART")
+SYS=/sys/class/block/$(basename "$PART")
+NUM=$(cat "$SYS/partition")
+DISK=/dev/$(basename "$(readlink -f "$SYS/..")")
+[ "$(findmnt -n -o FSTYPE "${GROW_MOUNT:-/}")" = ext4 ] || { echo "$PART is not ext4" >&2; exit 1; }
+
+# In 512-byte sectors
+START=$(cat "$SYS/start")
+OLD=$(cat "$SYS/size")
+END=$(cat "/sys/class/block/$(basename "$DISK")/size")
+for p in "/sys/class/block/$(basename "$DISK")"/*/start; do
+  [ "$(cat "$p")" -le "$START" ] || { echo "$PART is not the last partition on $DISK" >&2; exit 1; }
+done
+if [ "$SIZE" = + ]; then
+  NEW=$((END - START))
+else
+  NEW=$(($(numfmt --from=iec "$SIZE") / 512))
+fi
+echo "$PART: $((OLD / 2048)) MiB now, $((NEW / 2048)) MiB wanted, $(((END - START) / 2048)) MiB possible"
+[ $((START + NEW)) -le "$END" ] || { echo "The card is too small for that" >&2; exit 1; }
+if [ "$NEW" -gt "$OLD" ]; then
+  sfdisk -q -d "$DISK" > "/root/partition-table.$(date +%Y%m%d-%H%M%S)"
+  echo ",$NEW" | sfdisk -q --no-reread --no-tell-kernel --force -N "$NUM" "$DISK"
+  partx -u -n "$NUM" "$DISK"          # tell the kernel, with the partition in use
+  [ "$(cat "$SYS/size")" -eq "$NEW" ] || { echo "The kernel still sees the old size: reboot, then run this again" >&2; exit 1; }
+elif [ "$NEW" -lt "$OLD" ]; then
+  echo "It is larger already" >&2
+  exit 1
+fi
+resize2fs "$PART"
+df -h "${GROW_MOUNT:-/}"

@@ -1,0 +1,33 @@
+From 015808fbfeaf6e74337b33f82ee94eb9d124a323 Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Fri, 25 Dec 2026 06:09:42 -0700
+Subject: [PATCH 3/3] ARM: run VFP in flush-to-zero, default NaN mode
+
+The Cortex-A8 only runs single-precision VFP instructions in its NEON
+pipeline in this mode; its own VFP unit is several times slower.
+---
+ Descent3/sdlmain.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/Descent3/sdlmain.cpp b/Descent3/sdlmain.cpp
+index 68af687..ac335a4 100644
+--- a/Descent3/sdlmain.cpp
++++ b/Descent3/sdlmain.cpp
+@@ -189,6 +189,14 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR szCmdLine, int nC
+   bool enable_winconsole = FindArg("-winconsole");
+ #else
+ int main(int argc, char *argv[]) {
++#if defined(__arm__) && defined(__ARM_FP)
++  // Flush-to-zero and default NaN ("RunFast" mode): lets the Cortex-A8 run single-precision VFP instructions
++  // in its NEON pipeline, several times faster than in its small VFP unit
++  uint32_t fpscr;
++  __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
++  __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr | (3u << 24)));
++#endif
++
+   GatherArgs(argv);
+   bool enable_winconsole = true;
+ #endif
+-- 
+2.43.0
+

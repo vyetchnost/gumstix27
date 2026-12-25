@@ -1,0 +1,14 @@
+#!/bin/sh
+# Descent 3 on the HDMI display: SDL3's KMS/DRM backend and the OpenGL ES 2.0 renderer
+# (patches/d3/), on the SGX530 through /usr/local's Mesa. Sound through OpenAL Soft.
+# Game data in /root/descent3 (d3.hog, extra.hog, missions/, movies/); set D3_DATA for another
+# place. Pilots, saved games and settings go to ~/.local/share/Outrage Entertainment/Descent 3/.
+#   d3 [options]      e.g. d3 -glstats (frame rate and draw calls every 5 s), d3 -nointro
+DATA=${D3_DATA:-/root/descent3}
+[ -f "$DATA/d3.hog" ] || [ -f "$DATA/D3.HOG" ] || { echo "No d3.hog in $DATA: copy the game data there" >&2; exit 1; }
+export LD_LIBRARY_PATH=/usr/local/lib
+export SDL_VIDEO_DRIVER=kmsdrm
+export D3_AUDIO_OPENAL=1
+export ALSOFT_CONF=/opt/descent3/alsoft.conf
+cd "$DATA"
+exec /opt/descent3/Descent3 -gles -width 640 -height 480 -additionaldir "$DATA" "$@"

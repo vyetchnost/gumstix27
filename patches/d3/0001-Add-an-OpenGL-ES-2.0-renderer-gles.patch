@@ -1,0 +1,1758 @@
+From c99a0e382904c68546a474d0d4d2164f95688abe Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Fri, 25 Dec 2026 06:09:42 -0700
+Subject: [PATCH 1/3] Add an OpenGL ES 2.0 renderer (-gles)
+
+The renderer needs OpenGL 3.2 core, which embedded and older GPUs such as
+the PowerVR SGX530 (OMAP3) don't have. Put what it uses of OpenGL behind
+RendererBackend, with the existing code as RendererGL, and add RendererGLES:
+
+- Consecutive polygons with the same state go into one draw call.
+- One small shader per combination of textures and fog; fog is computed per
+  vertex, and gamma correction is done in the texture uploads and vertex
+  colors, not per pixel.
+- It draws straight to the window when that has the game's resolution, and
+  switches the display to that resolution in fullscreen. Otherwise it scales
+  through a texture, as OpenGL ES 2.0 can't blit.
+
+For both: don't blend for AT_TEXTURE, which replaced the destination anyway
+(GL_ONE, GL_ZERO); don't repeat active texture and viewport calls; load the
+function pointers again after the library was unloaded. -glstats prints the
+frame rate and draw statistics.
+---
+ USAGE.md                    |  30 ++
+ renderer/CMakeLists.txt     |   2 +
+ renderer/HardwareOpenGL.cpp | 557 ++++++++++++++++++++++--------------
+ renderer/RendererBackend.h  |  68 +++++
+ renderer/RendererGLES.h     | 474 ++++++++++++++++++++++++++++++
+ renderer/dyna_gl.h          |  25 +-
+ 6 files changed, 936 insertions(+), 220 deletions(-)
+ create mode 100644 renderer/RendererBackend.h
+ create mode 100644 renderer/RendererGLES.h
+
+diff --git a/USAGE.md b/USAGE.md
+index 65a1015..13e7492 100644
+--- a/USAGE.md
++++ b/USAGE.md
+@@ -154,6 +154,36 @@ The following command-line options are available in Descent 3. You can set comma
+ 
+     **Description:** Run game in fullscreen mode.
+ 
++- `-gles`
++
++    **Type:** boolean
++
++    **Default:** Off
++
++    **Platform:** all
++
++    **Description:** Renders with OpenGL ES 2.0 instead of OpenGL 3.2, for embedded and older GPUs. The display is switched to the game's resolution if it has such a mode.
++
++- `-glfbo`
++
++    **Type:** boolean
++
++    **Default:** Off
++
++    **Platform:** all
++
++    **Description:** With `-gles`, always render to an offscreen buffer first, even if the window has the game's resolution. Slower; for finding out about display problems.
++
++- `-glstats`
++
++    **Type:** boolean
++
++    **Default:** Off
++
++    **Platform:** all
++
++    **Description:** Prints the frame rate, polygons, draw calls and texture uploads to the terminal every five seconds.
++
+ - `-height <height>`
+ 
+     **Type:** integer
+diff --git a/renderer/CMakeLists.txt b/renderer/CMakeLists.txt
+index 07b10ec..862e4d4 100644
+--- a/renderer/CMakeLists.txt
++++ b/renderer/CMakeLists.txt
+@@ -14,6 +14,8 @@ add_custom_command(
+ set(HEADERS
+   dyna_gl.h
+   HardwareInternal.h
++  RendererBackend.h
++  RendererGLES.h
+   ShaderProgram.h
+   ${SHADERS_H}
+ )
+diff --git a/renderer/HardwareOpenGL.cpp b/renderer/HardwareOpenGL.cpp
+index a2dbffa..95f9640 100644
+--- a/renderer/HardwareOpenGL.cpp
++++ b/renderer/HardwareOpenGL.cpp
+@@ -18,9 +18,11 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstdlib>
+ #include <cstdio>
+ #include <cstring>
++#include <memory>
+ #include <optional>
+ 
+ // TODO: Use SDL_FunctionPointer properly instead
+@@ -53,6 +55,8 @@
+ #include "NewBitmap.h"
+ #include "shaders.h"
+ #include "ShaderProgram.h"
++#include "RendererBackend.h"
++#include "RendererGLES.h"
+ 
+ #if defined(WIN32)
+ #include "win/arb_extensions.h"
+@@ -68,8 +72,8 @@ uint8_t Renderer_close_flag = 0;
+ extern uint8_t Renderer_initted;
+ renderer_type Renderer_type = RENDERER_OPENGL;
+ 
+-struct Renderer {
+-  Renderer()
++struct RendererGL final : RendererBackend {
++  RendererGL()
+       : shader_{shaders::vertex,
+                 shaders::fragment,
+                 {vertexAttrib(3, GL_FLOAT, GL_FALSE, &PosColorUV2Vertex::pos, "in_pos"),
+@@ -83,12 +87,8 @@ struct Renderer {
+     shader_.setUniform1i("u_texture1", 1);
+   }
+ 
+-  /**
+-   * Sets the vertex transformation matrices. Takes all three of the MVP matrices at once, in order to avoid
+-   * multiple SetUniform operations. Pass std::nullopt for any matrices that should not be altered.
+-   */
+   void setTransform(std::optional<glm::mat4x4> const &model, std::optional<glm::mat4x4> const &view,
+-                    std::optional<glm::mat4x4> const &projection) {
++                    std::optional<glm::mat4x4> const &projection) override {
+     if (model) {
+       model_ = *model;
+     }
+@@ -103,7 +103,7 @@ struct Renderer {
+     shader_.setUniformMat4f("u_projection", projection_);
+   }
+ 
+-  void setTextureEnabled(GLuint index, bool enabled) {
++  void setTextureEnabled(GLuint index, bool enabled) override {
+     GLint bit = 1 << index;
+     if (enabled) {
+       texture_enable_ |= bit;
+@@ -129,28 +129,75 @@ struct Renderer {
+     return shader_.addVertexData(converted.cbegin(), converted.cend());
+   }
+ 
+-  void setFogEnabled(bool enabled) { shader_.setUniform1i("u_fog_enable", enabled); }
++  void setFogEnabled(bool enabled) override { shader_.setUniform1i("u_fog_enable", enabled); }
+ 
+-  void setFogBorders(float nearz, float farz) {
++  void setFogBorders(float nearz, float farz) override {
+     shader_.setUniform1f("u_fog_start", nearz);
+     shader_.setUniform1f("u_fog_end", farz);
+   }
+ 
+-  void setGammaCorrection(float gamma) { shader_.setUniform1f("u_gamma", gamma); }
++  void setGammaCorrection(float gamma) override { shader_.setUniform1f("u_gamma", gamma); }
++
++  void setBlend(bool enabled) override { toggle(GL_BLEND, enabled); }
++  void setBlendFunc(GLenum src, GLenum dst) override { dglBlendFunc(src, dst); }
++
++  void setDepthTest(bool enabled) override {
++    toggle(GL_DEPTH_TEST, enabled);
++    if (enabled) {
++      dglDepthFunc(GL_LEQUAL);
++    }
++  }
++
++  void setDepthMask(bool enabled) override { dglDepthMask(enabled ? GL_TRUE : GL_FALSE); }
++
++  void setPolygonOffset(bool enabled) override {
++    toggle(GL_POLYGON_OFFSET_FILL, enabled);
++    if (enabled) {
++      dglPolygonOffset(-1.0f, -1.0f);
++    }
++  }
++
++  void draw(GLenum mode, PosColorUVVertex const *vertices, size_t count) override {
++    dglDrawArrays(mode, addVertexData(vertices, vertices + count), count);
++    draw_calls_++;
++  }
++
++  void draw(GLenum mode, PosColorUV2Vertex const *vertices, size_t count) override {
++    dglDrawArrays(mode, addVertexData(vertices, vertices + count), count);
++    draw_calls_++;
++  }
++
++  unsigned takeDrawCalls() override {
++    unsigned const calls = draw_calls_;
++    draw_calls_ = 0;
++    return calls;
++  }
+ 
+-  void setFogColor(ddgr_color color) {
++  void setFogColor(ddgr_color color) override {
+     shader_.setUniform4fv("u_fog_color", GR_COLOR_RED(color) / 255.0f, GR_COLOR_GREEN(color) / 255.0f,
+                           GR_COLOR_BLUE(color) / 255.0f, 1);
+   }
+ 
+ private:
++  static void toggle(GLenum capability, bool enabled) {
++    if (enabled) {
++      dglEnable(capability);
++    } else {
++      dglDisable(capability);
++    }
++  }
++
++  unsigned draw_calls_{};
+   glm::mat4x4 model_;
+   glm::mat4x4 view_;
+   glm::mat4x4 projection_;
+   GLint texture_enable_{};
+   ShaderProgram<PosColorUV2Vertex> shader_;
+ };
+-std::optional<Renderer> gRenderer;
++static std::unique_ptr<RendererBackend> gRenderer;
++
++// Use OpenGL ES 2.0 (-gles)
++static bool OpenGL_ES = false;
+ 
+ #ifndef GL_UNSIGNED_SHORT_5_5_5_1
+ #define GL_UNSIGNED_SHORT_5_5_5_1 0x8034
+@@ -189,6 +236,9 @@ static int OpenGL_packed_pixels = 0;
+ static std::vector<GLuint> textures_;
+ static int OpenGL_cache_initted = 0;
+ static int OpenGL_last_bound[2];
++static int OpenGL_active_texture = -1;
++static float OpenGL_texture_gamma = 1.0f; // the gamma correction in the translate tables
++static int OpenGL_viewport[4] = {-1, -1, -1, -1};
+ 
+ extern int gpu_last_frame_polys_drawn;
+ extern int gpu_last_frame_verts_processed;
+@@ -221,11 +271,28 @@ bool opengl_Blending_on = false;
+ static oeApplication *ParentApplication = nullptr;
+ 
+ static GLuint GOpenGLFBO = 0;
++static GLuint GOpenGLFBOTexture = 0; // its color, with OpenGL ES
+ static GLuint GOpenGLRBOColor = 0;
+ static GLuint GOpenGLRBODepth = 0;
+ static GLuint GOpenGLFBOWidth = 0;
+ static GLuint GOpenGLFBOHeight = 0;
+ 
++// Selects a texture unit, if it isn't already
++static void opengl_ActiveTexture(int tn) {
++  if (OpenGL_active_texture != tn) {
++    OpenGL_active_texture = tn;
++    dglActiveTexture(GL_TEXTURE0 + tn);
++  }
++}
++
++static void opengl_Viewport(int x, int y, int width, int height) {
++  int const viewport[4] = {x, y, width, height};
++  if (!std::equal(std::begin(viewport), std::end(viewport), OpenGL_viewport)) {
++    std::copy(std::begin(viewport), std::end(viewport), OpenGL_viewport);
++    dglViewport(x, y, width, height);
++  }
++}
++
+ // returns true if the passed in extension name is supported
+ bool opengl_CheckExtension(std::string_view extName) {
+   GLint numExtensions;
+@@ -250,7 +317,7 @@ int opengl_MakeTextureObject(int tn) {
+   dglGenTextures(1, &num);
+   textures_.push_back(num);
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + tn);
++  opengl_ActiveTexture(tn);
+ 
+   dglBindTexture(GL_TEXTURE_2D, num);
+   dglPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+@@ -314,7 +381,7 @@ void opengl_SetDefaults() {
+   gpu_state.cur_alpha_type = AT_TEXTURE;
+ 
+   // Enable some states
+-  dglEnable(GL_BLEND);
++  gRenderer->setBlend(true);
+   dglEnable(GL_DITHER);
+   opengl_Blending_on = true;
+ 
+@@ -337,16 +404,30 @@ void opengl_SetDefaults() {
+   gpu_BindTexture(BAD_BITMAP_HANDLE, MAP_TYPE_BITMAP, 0);
+   gpu_BindTexture(BAD_BITMAP_HANDLE, MAP_TYPE_BITMAP, 1);
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + 1);
++  opengl_ActiveTexture(1);
+   gRenderer->setTextureEnabled(1, false);
+-  dglEnable(GL_BLEND);
+-  dglEnable(GL_DITHER);
+-  dglBlendFunc(GL_DST_COLOR, GL_ZERO);
+-  dglActiveTexture(GL_TEXTURE0_ARB + 0);
++  opengl_ActiveTexture(0);
+ }
+ 
+ extern renderer_preferred_state Render_preferred_state;
+ 
++// The last step of opengl_Setup()
++static int opengl_CreateRenderer(const int *width, const int *height) {
++  if (ParentApplication) {
++    reinterpret_cast<oeLnxApplication *>(ParentApplication)->set_sizepos(0, 0, *width, *height);
++  }
++
++  gRenderer.reset();
++  if (OpenGL_ES) {
++    gRenderer = std::make_unique<RendererGLES>();
++  } else {
++    gRenderer = std::make_unique<RendererGL>();
++  }
++
++  Already_loaded = 1;
++  return 1;
++}
++
+ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+   int winw = Video_res_list[Current_video_resolution_id].width;
+   int winh = Video_res_list[Current_video_resolution_id].height;
+@@ -364,6 +445,14 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+     }
+   }
+ 
++  OpenGL_ES = FindArg("-gles") != 0;
++
++  // SDL picks the library to load by the profile, so these come first
++  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, OpenGL_ES ? 2 : 3);
++  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, OpenGL_ES ? 0 : 2);
++  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
++                      OpenGL_ES ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE);
++
+   if (!Already_loaded) {
+     char gl_library[256];
+     int arg;
+@@ -408,10 +497,6 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+   SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+   SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
+   SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+-
+   if (!GSDLWindow) {
+     int display_num = 0;
+     int display_arg = FindArg("-display");
+@@ -420,6 +505,9 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+     // High-DPI support
+     {
+       float scale = SDL_GetDisplayContentScale(Display_id);
++      if (scale <= 0.0f) {
++        scale = 1.0f; // not known
++      }
+       LOG_WARNING.printf("Using content scale %f", scale);
+       winw = std::floor(static_cast<float>(winw) * scale);
+       winh = std::floor(static_cast<float>(winh) * scale);
+@@ -445,6 +533,8 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+     rend_SetFullScreen(Game_fullscreen);
+   } else if (!Game_fullscreen) {
+     SDL_SetWindowSize(GSDLWindow, winw, winh);
++  } else if (OpenGL_ES) {
++    rend_SetFullScreen(true); // the display mode follows the resolution
+   }
+ 
+   if (!GSDLGLContext) {
+@@ -458,7 +548,7 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+   }
+ 
+   try {
+-    LoadGLFnPtrs();
++    LoadGLFnPtrs(OpenGL_ES);
+   } catch (std::exception const &ex) {
+     // TODO: more raii-esque construction and cleanup here
+     SDL_GL_DestroyContext(GSDLGLContext);
+@@ -471,6 +561,10 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+     return 0;
+   }
+ 
++  // A new context: nothing is known about its state
++  OpenGL_active_texture = -1;
++  std::fill(std::begin(OpenGL_viewport), std::end(OpenGL_viewport), -1);
++
+   // clear the window framebuffer to start.
+   dglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   dglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+@@ -486,7 +580,10 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+     dglDeleteFramebuffers(1, &GOpenGLFBO);
+     dglDeleteRenderbuffers(1, &GOpenGLRBOColor);
+     dglDeleteRenderbuffers(1, &GOpenGLRBODepth);
+-    GOpenGLFBOWidth = GOpenGLFBOHeight = GOpenGLFBO = GOpenGLRBOColor = GOpenGLRBODepth = 0;
++    if (GOpenGLFBOTexture) {
++      dglDeleteTextures(1, &GOpenGLFBOTexture);
++    }
++    GOpenGLFBOWidth = GOpenGLFBOHeight = GOpenGLFBO = GOpenGLFBOTexture = GOpenGLRBOColor = GOpenGLRBODepth = 0;
+   }
+ 
+   const GLsizei w = (GLsizei)*width;
+@@ -495,13 +592,36 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+   GOpenGLFBOWidth = w;
+   GOpenGLFBOHeight = h;
+ 
++  if (OpenGL_ES) {
++    int window_w = 0, window_h = 0;
++    SDL_GetWindowSizeInPixels(GSDLWindow, &window_w, &window_h);
++    LOG_INFO.printf("OpenGL ES: window is %d x %d, game %d x %d", window_w, window_h, w, h);
++    if (window_w == w && window_h == h && !FindArg("-glfbo")) {
++      // Draw straight to the window: scaling through a framebuffer object would only cost fill rate
++      return opengl_CreateRenderer(width, height);
++    }
++  }
++
+   dglGenFramebuffers(1, &GOpenGLFBO);
+   dglBindFramebuffer(GL_FRAMEBUFFER, GOpenGLFBO);
+ 
+-  dglGenRenderbuffers(1, &GOpenGLRBOColor);
+-  dglBindRenderbuffer(GL_RENDERBUFFER, GOpenGLRBOColor);
+-  dglRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+-  dglFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, GOpenGLRBOColor);
++  if (OpenGL_ES) {
++    // OpenGL ES 2.0 cannot blit, so rend_Flip() draws this texture to the window
++    dglGenTextures(1, &GOpenGLFBOTexture);
++    opengl_ActiveTexture(0);
++    dglBindTexture(GL_TEXTURE_2D, GOpenGLFBOTexture);
++    dglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    dglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    dglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    dglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    dglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    dglFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, GOpenGLFBOTexture, 0);
++  } else {
++    dglGenRenderbuffers(1, &GOpenGLRBOColor);
++    dglBindRenderbuffer(GL_RENDERBUFFER, GOpenGLRBOColor);
++    dglRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
++    dglFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, GOpenGLRBOColor);
++  }
+ 
+   dglGenRenderbuffers(1, &GOpenGLRBODepth);
+   dglBindRenderbuffer(GL_RENDERBUFFER, GOpenGLRBODepth);
+@@ -525,14 +645,58 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+     return 0;
+   }
+ 
+-  if (ParentApplication) {
+-    reinterpret_cast<oeLnxApplication *>(ParentApplication)->set_sizepos(0, 0, *width, *height);
++  return opengl_CreateRenderer(width, height);
++}
++
++// Builds the tables that turn the game's 1555 and 4444 pixels into what we upload. With OpenGL ES, they also do
++// the gamma correction of the textures, which saves doing it for every pixel on the screen.
++static void opengl_BuildTranslateTables(float gamma) {
++  auto const correct = [gamma](float value) { return gamma == 1.0f ? value : std::pow(value, 1.0f / gamma); };
++  std::array<int, 32> packed5, full5; // a 5-bit channel as 5 and as 8 bits
++  std::array<int, 16> packed4, full4; // a 4-bit channel as 4 and as 8 bits
++  for (int i = 0; i < 32; i++) {
++    int c = i;
++#ifdef BRIGHTNESS_HACK
++    c = std::min<int>(c * BRIGHTNESS_HACK, 0x1F);
++#endif
++    float const value = correct((float)c / 31.0f);
++    packed5[i] = static_cast<int>(value * 31.0f + 0.5f);
++    full5[i] = 255 * value;
++  }
++  for (int i = 0; i < 16; i++) {
++    float const value = correct((float)i / 15.0f);
++    packed4[i] = static_cast<int>(value * 15.0f + 0.5f);
++    full4[i] = 255 * value;
+   }
+ 
+-  gRenderer.emplace();
++  LOG_INFO << "Building OpenGL translate tables...";
++  for (int i = 0; i < 65536; i++) {
++    int const r5 = (i >> 10) & 0x1f, g5 = (i >> 5) & 0x1f, b5 = i & 0x1f;
++    int const a4 = (i >> 12) & 0xf, r4 = (i >> 8) & 0xf, g4 = (i >> 4) & 0xf, b4 = i & 0xf;
+ 
+-  Already_loaded = 1;
+-  return 1;
++    if (opengl_packed_Translate_table) {
++      uint16_t pix = 0;
++      if (i & OPAQUE_FLAG) {
++        pix = (packed5[r5] << 11) | (packed5[g5] << 6) | (packed5[b5] << 1) | 1;
++      }
++      opengl_packed_Translate_table[i] = INTEL_INT(pix);
++
++      pix = (packed4[r4] << 12) | (packed4[g4] << 8) | (packed4[b4] << 4) | a4;
++      opengl_packed_4444_translate_table[i] = INTEL_INT(pix);
++    }
++
++    if (opengl_Translate_table) {
++      uint32_t pix = 0;
++      if (i & OPAQUE_FLAG) {
++        pix = (255u << 24) | (full5[b5] << 16) | (full5[g5] << 8) | full5[r5];
++      }
++      opengl_Translate_table[i] = INTEL_INT(pix);
++
++      uint32_t const a8 = 255 * ((float)a4 / 15.0f);
++      pix = (a8 << 24) | (full4[b4] << 16) | (full4[g4] << 8) | full4[r4];
++      opengl_4444_translate_table[i] = INTEL_INT(pix);
++    }
++  }
+ }
+ 
+ // Sets up our OpenGL rendering context
+@@ -540,7 +704,6 @@ int opengl_Setup(oeApplication *app, const int *width, const int *height) {
+ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+   int width, height;
+   int retval = 1;
+-  int i;
+ 
+   LOG_INFO << "Setting up opengl mode!";
+ 
+@@ -573,10 +736,11 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+   opengl_GetInformation();
+ 
+   // Do we have packed pixel formats?
+-  OpenGL_packed_pixels = opengl_CheckExtension("GL_EXT_packed_pixels");
++  OpenGL_packed_pixels = OpenGL_ES || opengl_CheckExtension("GL_EXT_packed_pixels");
+ 
+   opengl_InitCache();
+ 
++  // OpenGL ES always has them, and uses both kinds: see opengl_TranslateBitmapToOpenGL()
+   if (OpenGL_packed_pixels) {
+     opengl_packed_Upload_data = mem_rmalloc<uint16_t>(2048 * 2048);
+     opengl_packed_Translate_table = mem_rmalloc<uint16_t>(65536);
+@@ -585,46 +749,8 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+     ASSERT(opengl_packed_Upload_data);
+     ASSERT(opengl_packed_Translate_table);
+     ASSERT(opengl_packed_4444_translate_table);
+-
+-    LOG_INFO << "Building packed OpenGL translate table...";
+-
+-    for (i = 0; i < 65536; i++) {
+-      int r = (i >> 10) & 0x1f;
+-      int g = (i >> 5) & 0x1f;
+-      int b = i & 0x1f;
+-
+-#ifdef BRIGHTNESS_HACK
+-      r *= BRIGHTNESS_HACK;
+-      g *= BRIGHTNESS_HACK;
+-      b *= BRIGHTNESS_HACK;
+-      if (r > 0x1F)
+-        r = 0x1F;
+-      if (g > 0x1F)
+-        g = 0x1F;
+-      if (b > 0x1F)
+-        b = 0x1F;
+-#endif
+-
+-      uint16_t pix;
+-
+-      if (!(i & OPAQUE_FLAG)) {
+-        pix = 0;
+-      } else {
+-        pix = (r << 11) | (g << 6) | (b << 1) | 1;
+-      }
+-
+-      opengl_packed_Translate_table[i] = INTEL_INT(pix);
+-
+-      // 4444 table
+-      int a = (i >> 12) & 0xf;
+-      r = (i >> 8) & 0xf;
+-      g = (i >> 4) & 0xf;
+-      b = i & 0xf;
+-
+-      pix = (r << 12) | (g << 8) | (b << 4) | a;
+-      opengl_packed_4444_translate_table[i] = INTEL_INT(pix);
+-    }
+-  } else {
++  }
++  if (!OpenGL_packed_pixels || OpenGL_ES) {
+     opengl_Upload_data = mem_rmalloc<uint32_t>(2048 * 2048);
+     opengl_Translate_table = mem_rmalloc<uint32_t>(65536);
+     opengl_4444_translate_table = mem_rmalloc<uint32_t>(65536);
+@@ -632,64 +758,9 @@ int opengl_Init(oeApplication *app, renderer_preferred_state *pref_state) {
+     ASSERT(opengl_Upload_data);
+     ASSERT(opengl_Translate_table);
+     ASSERT(opengl_4444_translate_table);
+-
+-    LOG_INFO << "Building OpenGL translate table...";
+-
+-    for (i = 0; i < 65536; i++) {
+-      uint32_t pix;
+-      int r = (i >> 10) & 0x1f;
+-      int g = (i >> 5) & 0x1f;
+-      int b = i & 0x1f;
+-
+-#ifdef BRIGHTNESS_HACK
+-      r *= BRIGHTNESS_HACK;
+-      g *= BRIGHTNESS_HACK;
+-      b *= BRIGHTNESS_HACK;
+-      if (r > 0x1F)
+-        r = 0x1F;
+-      if (g > 0x1F)
+-        g = 0x1F;
+-      if (b > 0x1F)
+-        b = 0x1F;
+-#endif
+-
+-      float fr = (float)r / 31.0f;
+-      float fg = (float)g / 31.0f;
+-      float fb = (float)b / 31.0f;
+-
+-      r = 255 * fr;
+-      g = 255 * fg;
+-      b = 255 * fb;
+-
+-      if (!(i & OPAQUE_FLAG)) {
+-        pix = 0;
+-      } else {
+-        pix = (255 << 24) | (b << 16) | (g << 8) | (r);
+-      }
+-
+-      opengl_Translate_table[i] = INTEL_INT(pix);
+-
+-      // Do 4444
+-      int a = (i >> 12) & 0xf;
+-      r = (i >> 8) & 0xf;
+-      g = (i >> 4) & 0xf;
+-      b = i & 0xf;
+-
+-      float fa = (float)a / 15.0f;
+-      fr = (float)r / 15.0f;
+-      fg = (float)g / 15.0f;
+-      fb = (float)b / 15.0f;
+-
+-      a = 255 * fa;
+-      r = 255 * fr;
+-      g = 255 * fg;
+-      b = 255 * fb;
+-
+-      pix = (a << 24) | (b << 16) | (g << 8) | (r);
+-
+-      opengl_4444_translate_table[i] = INTEL_INT(pix);
+-    }
+   }
++  OpenGL_texture_gamma = OpenGL_ES ? gpu_preferred_state.gamma : 1.0f;
++  opengl_BuildTranslateTables(OpenGL_texture_gamma);
+ 
+   opengl_SetDefaults();
+ 
+@@ -717,7 +788,7 @@ void opengl_Close(const bool just_resizing) {
+     SDL_GL_MakeCurrent(nullptr, nullptr);
+     SDL_GL_DestroyContext(GSDLGLContext);
+     GSDLGLContext = nullptr;
+-    GOpenGLFBOWidth = GOpenGLFBOHeight = GOpenGLFBO = GOpenGLRBOColor = GOpenGLRBODepth = 0;
++    GOpenGLFBOWidth = GOpenGLFBOHeight = GOpenGLFBO = GOpenGLFBOTexture = GOpenGLRBOColor = GOpenGLRBODepth = 0;
+   }
+ 
+   if (!just_resizing && GSDLWindow) {
+@@ -725,30 +796,18 @@ void opengl_Close(const bool just_resizing) {
+     GSDLWindow = nullptr;
+   }
+ 
+-  if (OpenGL_packed_pixels) {
+-    if (opengl_packed_Upload_data) {
+-      mem_free(opengl_packed_Upload_data);
++  auto const release = [](auto *&data) {
++    if (data) {
++      mem_free(data);
++      data = nullptr;
+     }
+-    if (opengl_packed_Translate_table) {
+-      mem_free(opengl_packed_Translate_table);
+-    }
+-    if (opengl_packed_4444_translate_table) {
+-      mem_free(opengl_packed_4444_translate_table);
+-    }
+-    opengl_packed_Upload_data = nullptr;
+-    opengl_packed_Translate_table = nullptr;
+-    opengl_packed_4444_translate_table = nullptr;
+-  } else {
+-    if (opengl_Upload_data)
+-      mem_free(opengl_Upload_data);
+-    if (opengl_Translate_table)
+-      mem_free(opengl_Translate_table);
+-    if (opengl_4444_translate_table)
+-      mem_free(opengl_4444_translate_table);
+-    opengl_Upload_data = nullptr;
+-    opengl_Translate_table = nullptr;
+-    opengl_4444_translate_table = nullptr;
+-  }
++  };
++  release(opengl_packed_Upload_data);
++  release(opengl_packed_Translate_table);
++  release(opengl_packed_4444_translate_table);
++  release(opengl_Upload_data);
++  release(opengl_Translate_table);
++  release(opengl_4444_translate_table);
+ 
+   if (OpenGL_cache_initted) {
+     mem_free(OpenGL_lightmap_remap);
+@@ -769,7 +828,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+   int w, h;
+   int size;
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + tn);
++  opengl_ActiveTexture(tn);
+ 
+   if (map_type == MAP_TYPE_LIGHTMAP) {
+     if (GameLightmaps[bm_handle].flags & LF_BRAND_NEW)
+@@ -798,7 +857,12 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+     OpenGL_last_bound[tn] = texnum;
+   }
+ 
+-  if (OpenGL_packed_pixels) {
++  // OpenGL ES wants the internal format to be the same as the format
++  const GLint internal_5551 = OpenGL_ES ? GL_RGBA : GL_RGB5_A1;
++  const GLint internal_4444 = OpenGL_ES ? GL_RGBA : GL_RGBA4;
++
++  // With gamma correction done in the translate tables, 5 bits per channel would show bands in lightmaps
++  if (OpenGL_packed_pixels && !(OpenGL_ES && map_type == MAP_TYPE_LIGHTMAP)) {
+     if (map_type == MAP_TYPE_LIGHTMAP) {
+       uint16_t *left_data = (uint16_t *)opengl_packed_Upload_data;
+       int bm_left = 0;
+@@ -814,7 +878,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+         dglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size, size, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
+                          opengl_packed_Upload_data);
+       } else {
+-        dglTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, size, size, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
++        dglTexImage2D(GL_TEXTURE_2D, 0, internal_5551, size, size, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
+                       opengl_packed_Upload_data);
+       }
+     } else {
+@@ -836,9 +900,18 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+           w = bm_w(bm_handle, NUM_MIP_LEVELS - 1);
+           h = bm_h(bm_handle, NUM_MIP_LEVELS - 1);
+ 
++          if (OpenGL_ES && std::max(w, h) >> (m - (NUM_MIP_LEVELS - 1)) < 1)
++            break; // past 1 x 1
++
+           w >>= m - (NUM_MIP_LEVELS - 1);
+           h >>= m - (NUM_MIP_LEVELS - 1);
+ 
++          if (OpenGL_ES) {
++            // A missing level makes the whole texture black
++            w = std::max(w, 1);
++            h = std::max(h, 1);
++          }
++
+           if ((w < 1) || (h < 1))
+             continue;
+         }
+@@ -857,7 +930,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+             dglTexSubImage2D(GL_TEXTURE_2D, m, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4,
+                              opengl_packed_Upload_data);
+           } else {
+-            dglTexImage2D(GL_TEXTURE_2D, m, GL_RGBA4, w, h, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4,
++            dglTexImage2D(GL_TEXTURE_2D, m, internal_4444, w, h, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4,
+                           opengl_packed_Upload_data);
+           }
+         } else {
+@@ -870,7 +943,7 @@ void opengl_TranslateBitmapToOpenGL(int texnum, int bm_handle, int map_type, int
+             dglTexSubImage2D(GL_TEXTURE_2D, m, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
+                              opengl_packed_Upload_data);
+           } else {
+-            dglTexImage2D(GL_TEXTURE_2D, m, GL_RGB5_A1, w, h, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
++            dglTexImage2D(GL_TEXTURE_2D, m, internal_5551, w, h, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
+                           opengl_packed_Upload_data);
+           }
+         }
+@@ -1000,7 +1073,7 @@ int opengl_MakeBitmapCurrent(int handle, int map_type, int tn) {
+   }
+ 
+   if (OpenGL_last_bound[tn] != texnum) {
+-    dglActiveTexture(GL_TEXTURE0_ARB + tn);
++    opengl_ActiveTexture(tn);
+ 
+     dglBindTexture(GL_TEXTURE_2D, texnum);
+     OpenGL_last_bound[tn] = texnum;
+@@ -1029,7 +1102,7 @@ void opengl_MakeWrapTypeCurrent(int handle, int map_type, int tn) {
+   if (uwrap == dest_wrap)
+     return;
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + tn);
++  opengl_ActiveTexture(tn);
+ 
+   OpenGL_sets_this_frame[1]++;
+ 
+@@ -1072,7 +1145,7 @@ void opengl_MakeFilterTypeCurrent(int handle, int map_type, int tn) {
+   if (magf == dest_state)
+     return;
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + tn);
++  opengl_ActiveTexture(tn);
+ 
+   OpenGL_sets_this_frame[2]++;
+ 
+@@ -1133,11 +1206,30 @@ void gpu_DrawFlatPolygon3D(g3Point **p, int nv) {
+ void rend_SetGammaValue(float val) {
+   gpu_preferred_state.gamma = val;
+   gRenderer->setGammaCorrection(val);
++  if (OpenGL_ES && val != OpenGL_texture_gamma) {
++    // The textures have it built in: make new tables, and have everything uploaded again
++    OpenGL_texture_gamma = val;
++    opengl_BuildTranslateTables(val);
++    for (int i = 0; i < MAX_BITMAPS; i++) {
++      GameBitmaps[i].flags |= BF_CHANGED;
++    }
++    for (int i = 0; i < MAX_LIGHTMAPS; i++) {
++      GameLightmaps[i].flags |= LF_CHANGED;
++    }
++  }
+   LOG_DEBUG.printf("Setting gamma to %f", val);
+ }
+ 
+ void rend_SetFullScreen(bool fullscreen) {
+   if (GSDLWindow) {
++    SDL_DisplayMode mode;
++    if (fullscreen && OpenGL_ES &&
++        SDL_GetClosestFullscreenDisplayMode(Display_id, gpu_preferred_state.width, gpu_preferred_state.height, 0.0f,
++                                            false, &mode)) {
++      // Let the display do the scaling
++      LOG_INFO.printf("Display mode %d x %d, %.1f Hz", mode.w, mode.h, mode.refresh_rate);
++      SDL_SetWindowFullscreenMode(GSDLWindow, &mode);
++    }
+     SDL_SetWindowFullscreen(GSDLWindow, fullscreen);
+     SDL_SyncWindow(GSDLWindow);
+   }
+@@ -1326,7 +1418,7 @@ void gpu_RenderPolygon(PosColorUVVertex *vData, uint32_t nv) {
+   gRenderer->setTextureEnabled(1, false);
+ 
+   // draw the data in the arrays
+-  dglDrawArrays(GL_TRIANGLE_FAN, gRenderer->addVertexData(vData, vData + nv), nv);
++  gRenderer->draw(GL_TRIANGLE_FAN, vData, nv);
+ 
+   if (gpu_state.cur_texture_quality == 0) {
+     // re-enable textures
+@@ -1340,7 +1432,7 @@ void gpu_RenderPolygon(PosColorUVVertex *vData, uint32_t nv) {
+ void gpu_RenderPolygonUV2(PosColorUV2Vertex *vData, uint32_t nv) {
+   gRenderer->setTextureEnabled(1, true);
+ 
+-  dglDrawArrays(GL_TRIANGLE_FAN, gRenderer->addVertexData(vData, vData + nv), nv);
++  gRenderer->draw(GL_TRIANGLE_FAN, vData, nv);
+   OpenGL_polys_drawn++;
+   OpenGL_verts_processed += nv;
+ 
+@@ -1364,7 +1456,7 @@ void rend_SetLighting(light_state state) {
+   if (state == gpu_state.cur_light_state)
+     return; // No redundant state setting
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + 0);
++  opengl_ActiveTexture(0);
+ 
+   OpenGL_sets_this_frame[4]++;
+ 
+@@ -1405,7 +1497,7 @@ void rend_SetTextureType(texture_type state) {
+   if (state == gpu_state.cur_texture_type)
+     return; // No redundant state setting
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + 0);
++  opengl_ActiveTexture(0);
+   OpenGL_sets_this_frame[3]++;
+ 
+   switch (state) {
+@@ -1431,6 +1523,7 @@ void rend_SetTextureType(texture_type state) {
+ 
+ void rend_StartFrame(int x1, int y1, int x2, int y2, int clear_flags) {
+   if (clear_flags & RF_CLEAR_ZBUFFER) {
++    gRenderer->sync();
+     dglClear(GL_DEPTH_BUFFER_BIT);
+   }
+   gpu_state.clip_x1 = x1;
+@@ -1439,6 +1532,34 @@ void rend_StartFrame(int x1, int y1, int x2, int y2, int clear_flags) {
+   gpu_state.clip_y2 = y2;
+ }
+ 
++// Prints frame rate and drawing statistics every five seconds (-glstats)
++static void opengl_CountFrame() {
++  static const bool enabled = FindArg("-glstats") != 0;
++  static uint64_t start = 0, frames = 0, polys = 0, vertices = 0, draws = 0, uploads = 0;
++
++  const unsigned calls = gRenderer->takeDrawCalls();
++  if (!enabled) {
++    return;
++  }
++  const uint64_t now = SDL_GetTicks();
++  if (start == 0) {
++    start = now;
++    return;
++  }
++  frames++;
++  polys += OpenGL_polys_drawn;
++  vertices += OpenGL_verts_processed;
++  draws += calls;
++  uploads += OpenGL_uploads;
++  if (now - start >= 5000) {
++    fprintf(stderr, "%.1f fps; per frame %.1f ms, %.0f polygons, %.0f vertices, %.0f draw calls, %.1f texture uploads\n",
++            frames * 1000.0 / (now - start), double(now - start) / frames, double(polys) / frames,
++            double(vertices) / frames, double(draws) / frames, double(uploads) / frames);
++    start = now;
++    frames = polys = vertices = draws = uploads = 0;
++  }
++}
++
+ // Flips the screen
+ void rend_Flip() {
+ #ifndef RELEASE
+@@ -1456,6 +1577,9 @@ void rend_Flip() {
+   }
+ #endif
+ 
++  gRenderer->sync();
++  opengl_CountFrame();
++
+   gpu_last_frame_polys_drawn = OpenGL_polys_drawn;
+   gpu_last_frame_verts_processed = OpenGL_verts_processed;
+   gpu_last_uploaded = OpenGL_uploads;
+@@ -1481,12 +1605,22 @@ void rend_Flip() {
+     const int centeredX = (w - scaledWidth) / 2;
+     const int centeredY = (h - scaledHeight) / 2;
+ 
+-    dglBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+-    dglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+-    dglClear(GL_COLOR_BUFFER_BIT); // in case the Steam Overlay wrote to places we don't blit over.
+-    dglBlitFramebuffer(0, 0, GOpenGLFBOWidth, GOpenGLFBOHeight, centeredX, centeredY, centeredX + scaledWidth,
+-                       centeredY + scaledHeight, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+-    dglBindFramebuffer(GL_FRAMEBUFFER, 0);
++    if (OpenGL_ES) {
++      dglBindFramebuffer(GL_FRAMEBUFFER, 0);
++      dglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++      dglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++      opengl_Viewport(centeredX, centeredY, scaledWidth, scaledHeight);
++      opengl_ActiveTexture(0);
++      gRenderer->present(GOpenGLFBOTexture);
++      OpenGL_last_bound[0] = GOpenGLFBOTexture;
++    } else {
++      dglBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++      dglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++      dglClear(GL_COLOR_BUFFER_BIT); // in case the Steam Overlay wrote to places we don't blit over.
++      dglBlitFramebuffer(0, 0, GOpenGLFBOWidth, GOpenGLFBOHeight, centeredX, centeredY, centeredX + scaledWidth,
++                         centeredY + scaledHeight, GL_COLOR_BUFFER_BIT, GL_LINEAR);
++      dglBindFramebuffer(GL_FRAMEBUFFER, 0);
++    }
+   }
+ 
+   SDL_GL_SwapWindow(GSDLWindow);
+@@ -1494,7 +1628,7 @@ void rend_Flip() {
+   // go back to drawing on the FBO until we want to blit to the window framebuffer again.
+   if (GOpenGLFBO != 0) {
+     dglBindFramebuffer(GL_FRAMEBUFFER, GOpenGLFBO);
+-    dglViewport(0, 0, GOpenGLFBOWidth, GOpenGLFBOHeight);
++    opengl_Viewport(0, 0, GOpenGLFBOWidth, GOpenGLFBOHeight);
+     dglScissor(0, 0, GOpenGLFBOWidth, GOpenGLFBOHeight);
+   }
+ }
+@@ -1511,12 +1645,7 @@ void rend_SetZBufferState(int8_t state) {
+ 
+   //	mprintf(0,"OPENGL: Setting zbuffer state to %d.\n",state);
+ 
+-  if (state) {
+-    dglEnable(GL_DEPTH_TEST);
+-    dglDepthFunc(GL_LEQUAL);
+-  } else {
+-    dglDisable(GL_DEPTH_TEST);
+-  }
++  gRenderer->setDepthTest(state);
+ 
+   CHECK_ERROR(14)
+ }
+@@ -1527,13 +1656,18 @@ void rend_ClearScreen(ddgr_color color) {
+   int g = (color >> 8 & 0xFF);
+   int b = (color & 0xFF);
+ 
+-  dglClearColor((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, 0);
++  gRenderer->sync();
++  // With OpenGL ES this can be the very buffer the display shows, so it has to be opaque
++  dglClearColor((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, OpenGL_ES ? 1.0f : 0.0f);
+ 
+   dglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+ }
+ 
+ // Clears the zbuffer for the screen
+-void rend_ClearZBuffer() { dglClear(GL_DEPTH_BUFFER_BIT); }
++void rend_ClearZBuffer() {
++  gRenderer->sync();
++  dglClear(GL_DEPTH_BUFFER_BIT);
++}
+ 
+ // Clears the zbuffer for the screen
+ void rend_ResetCache() {
+@@ -1553,9 +1687,11 @@ void rend_FillRect(ddgr_color color, int x1, int y1, int x2, int y2) {
+   x1 += gpu_state.clip_x1;
+   y1 += gpu_state.clip_y1;
+ 
++  gRenderer->sync();
+   dglEnable(GL_SCISSOR_TEST);
+   dglScissor(x1, gpu_state.screen_height - (height + y1), width, height);
+-  dglClearColor((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, 0);
++  // With OpenGL ES this can be the very buffer the display shows, so it has to be opaque
++  dglClearColor((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, OpenGL_ES ? 1.0f : 0.0f);
+   dglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+ 
+   width = gpu_state.clip_x2 - gpu_state.clip_x1;
+@@ -1574,7 +1710,7 @@ void rend_SetPixel(ddgr_color color, int x, int y) {
+       {GR_COLOR_RED(color) / 255.0f, GR_COLOR_GREEN(color) / 255.0f, GR_COLOR_BLUE(color) / 255.0f, 1},
+       {},
+       {}};
+-  dglDrawArrays(GL_POINTS, gRenderer->addVertexData(&vtx, &vtx + 1), 1);
++  gRenderer->draw(GL_POINTS, &vtx, 1);
+ }
+ 
+ // Sets a pixel on the display
+@@ -1611,7 +1747,7 @@ void rend_DrawLine(int x1, int y1, int x2, int y2) {
+       PosColorUV2Vertex{
+           {static_cast<float>(x2 + gpu_state.clip_x1), static_cast<float>(y2 + gpu_state.clip_y1), 0}, color, {}, {}}};
+ 
+-  dglDrawArrays(GL_LINES, gRenderer->addVertexData(vertices.begin(), vertices.end()), vertices.size());
++  gRenderer->draw(GL_LINES, vertices.data(), vertices.size());
+ 
+   rend_SetAlphaType(atype);
+   rend_SetLighting(ltype);
+@@ -1625,26 +1761,22 @@ void rend_SetAlphaType(int8_t atype) {
+   if (atype == gpu_state.cur_alpha_type)
+     return; // don't set it redundantly
+ 
+-  dglActiveTexture(GL_TEXTURE0_ARB + 0);
++  opengl_ActiveTexture(0);
+   OpenGL_sets_this_frame[6]++;
+ 
+-  if (atype == AT_ALWAYS) {
+-    if (opengl_Blending_on) {
+-      dglDisable(GL_BLEND);
+-      opengl_Blending_on = false;
+-    }
+-  } else {
+-    if (!opengl_Blending_on) {
+-      dglEnable(GL_BLEND);
+-      opengl_Blending_on = true;
+-    }
++  // AT_TEXTURE replaces what is there too (GL_ONE, GL_ZERO). Without blending, a GPU that sorts out what is
++  // visible before it starts shading (like PowerVR's) only has to shade the frontmost polygon.
++  const bool blend = atype != AT_ALWAYS && atype != AT_TEXTURE;
++  if (blend != opengl_Blending_on) {
++    gRenderer->setBlend(blend);
++    opengl_Blending_on = blend;
+   }
+ 
+   switch (atype) {
+   case AT_ALWAYS:
+   case AT_TEXTURE:
+     rend_SetAlphaValue(255);
+-    dglBlendFunc(GL_ONE, GL_ZERO);
++    gRenderer->setBlendFunc(GL_ONE, GL_ZERO);
+     break;
+   case AT_CONSTANT:
+   case AT_CONSTANT_TEXTURE:
+@@ -1652,17 +1784,17 @@ void rend_SetAlphaType(int8_t atype) {
+   case AT_CONSTANT_TEXTURE_VERTEX:
+   case AT_CONSTANT_VERTEX:
+   case AT_TEXTURE_VERTEX:
+-    dglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    gRenderer->setBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+     break;
+   case AT_LIGHTMAP_BLEND:
+-    dglBlendFunc(GL_DST_COLOR, GL_ZERO);
++    gRenderer->setBlendFunc(GL_DST_COLOR, GL_ZERO);
+     break;
+   case AT_SATURATE_TEXTURE:
+   case AT_LIGHTMAP_BLEND_SATURATE:
+   case AT_SATURATE_VERTEX:
+   case AT_SATURATE_CONSTANT_VERTEX:
+   case AT_SATURATE_TEXTURE_VERTEX:
+-    dglBlendFunc(GL_SRC_ALPHA, GL_ONE);
++    gRenderer->setBlendFunc(GL_SRC_ALPHA, GL_ONE);
+     break;
+   case AT_SPECULAR:
+     break;
+@@ -1689,7 +1821,7 @@ void rend_DrawSpecialLine(g3Point *p0, g3Point *p1) {
+                              {}};
+   });
+ 
+-  dglDrawArrays(GL_LINES, gRenderer->addVertexData(vertices.begin(), vertices.end()), vertices.size());
++  gRenderer->draw(GL_LINES, vertices.data(), vertices.size());
+ }
+ 
+ // Takes a screenshot of the current frame and puts it into the handle passed
+@@ -1736,11 +1868,7 @@ void rend_Screenshot(int bm_handle) {
+ // Enables/disables writes the depth buffer
+ void rend_SetZBufferWriteMask(int state) {
+   OpenGL_sets_this_frame[5]++;
+-  if (state) {
+-    dglDepthMask(GL_TRUE);
+-  } else {
+-    dglDepthMask(GL_FALSE);
+-  }
++  gRenderer->setDepthMask(state);
+ }
+ 
+ int rend_ReInit() {
+@@ -1793,12 +1921,7 @@ void rend_CloseOpenGLWindow() {
+ // Sets the hardware bias level for coplanar polygons
+ // This helps reduce z buffer artifacts
+ void rend_SetCoplanarPolygonOffset(float factor) {
+-  if (factor == 0.0f) {
+-    dglDisable(GL_POLYGON_OFFSET_FILL);
+-  } else {
+-    dglEnable(GL_POLYGON_OFFSET_FILL);
+-    dglPolygonOffset(-1.0f, -1.0f);
+-  }
++  gRenderer->setPolygonOffset(factor != 0.0f);
+ }
+ 
+ // returns the direct draw object
+@@ -1816,12 +1939,12 @@ void rend_TransformSetToPassthru() {
+   gRenderer->setTransform(glm::mat4x4{1}, glm::mat4x4{1}, glm::ortho<float>(0, width, height, 0, 0, 1));
+ 
+   // Viewport
+-  dglViewport(0, 0, width, height);
++  opengl_Viewport(0, 0, width, height);
+   dglScissor(0, 0, width, height);
+ }
+ 
+ void rend_TransformSetViewport(int lx, int ty, int width, int height) {
+-  dglViewport(lx, gpu_state.screen_height - (ty + height - 1), width, height);
++  opengl_Viewport(lx, gpu_state.screen_height - (ty + height - 1), width, height);
+ }
+ 
+ void rend_TransformSetProjection(float trans[4][4]) {
+diff --git a/renderer/RendererBackend.h b/renderer/RendererBackend.h
+new file mode 100644
+index 0000000..0780327
+--- /dev/null
++++ b/renderer/RendererBackend.h
+@@ -0,0 +1,68 @@
++/*
++* Descent 3
++* Copyright (C) 2026 Descent Developers
++*
++* This program is free software: you can redistribute it and/or modify
++* it under the terms of the GNU General Public License as published by
++* the Free Software Foundation, either version 3 of the License, or
++* (at your option) any later version.
++*
++* This program is distributed in the hope that it will be useful,
++* but WITHOUT ANY WARRANTY; without even the implied warranty of
++* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++* GNU General Public License for more details.
++*
++* You should have received a copy of the GNU General Public License
++* along with this program.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#pragma once
++
++#include <cstddef>
++#include <optional>
++
++#include <glm/mat4x4.hpp>
++
++#include "dyna_gl.h"
++#include "grdefs.h"
++#include "HardwareInternal.h"
++
++/**
++ * What the renderer needs from an OpenGL flavor: OpenGL 3.2 core (RendererGL, in
++ * HardwareOpenGL.cpp) or OpenGL ES 2.0 (RendererGLES).
++ */
++struct RendererBackend {
++  virtual ~RendererBackend() = default;
++
++  /**
++   * Sets the vertex transformation matrices. Takes all three of the MVP matrices at once, in order to avoid
++   * multiple SetUniform operations. Pass std::nullopt for any matrices that should not be altered.
++   */
++  virtual void setTransform(std::optional<glm::mat4x4> const &model, std::optional<glm::mat4x4> const &view,
++                            std::optional<glm::mat4x4> const &projection) = 0;
++  virtual void setTextureEnabled(GLuint index, bool enabled) = 0;
++  virtual void setFogEnabled(bool enabled) = 0;
++  virtual void setFogBorders(float nearz, float farz) = 0;
++  virtual void setFogColor(ddgr_color color) = 0;
++  virtual void setGammaCorrection(float gamma) = 0;
++
++  virtual void setBlend(bool enabled) = 0;
++  virtual void setBlendFunc(GLenum src, GLenum dst) = 0;
++  virtual void setDepthTest(bool enabled) = 0;
++  virtual void setDepthMask(bool enabled) = 0;
++  virtual void setPolygonOffset(bool enabled) = 0;
++
++  /// Draws GL_TRIANGLE_FAN (one polygon), GL_LINES or GL_POINTS.
++  virtual void draw(GLenum mode, PosColorUVVertex const *vertices, size_t count) = 0;
++  virtual void draw(GLenum mode, PosColorUV2Vertex const *vertices, size_t count) = 0;
++
++  /// Brings OpenGL up to date with everything drawn and set so far. Needed before glClear, which depends on
++  /// the depth mask, and before reading or showing the frame.
++  virtual void sync() {}
++
++  /// Draws a texture over the whole viewport.
++  virtual void present(GLuint texture) {}
++
++  /// Draw calls since the last time this was called.
++  virtual unsigned takeDrawCalls() = 0;
++};
+diff --git a/renderer/RendererGLES.h b/renderer/RendererGLES.h
+new file mode 100644
+index 0000000..ff8cf9e
+--- /dev/null
++++ b/renderer/RendererGLES.h
+@@ -0,0 +1,474 @@
++/*
++* Descent 3
++* Copyright (C) 2026 Descent Developers
++*
++* This program is free software: you can redistribute it and/or modify
++* it under the terms of the GNU General Public License as published by
++* the Free Software Foundation, either version 3 of the License, or
++* (at your option) any later version.
++*
++* This program is distributed in the hope that it will be useful,
++* but WITHOUT ANY WARRANTY; without even the implied warranty of
++* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++* GNU General Public License for more details.
++*
++* You should have received a copy of the GNU General Public License
++* along with this program.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#include <glm/mat4x4.hpp>
++#include <glm/gtc/type_ptr.hpp>
++
++#include "RendererBackend.h"
++
++/**
++ * OpenGL ES 2.0 backend, written for slow GPUs and drivers (the PowerVR SGX530 of the OMAP3 and the like).
++ *
++ * - Polygons are collected and drawn together for as long as the state they need stays the same, instead of
++ *   one draw call each. State set through this class is only compared and applied when something is drawn, so
++ *   switching it back and forth costs nothing. Any other OpenGL call made in between (a texture bind or upload,
++ *   say) first draws what has been collected, through GLBeforeCall.
++ * - There is one small shader per combination of textures and fog, and none of them does gamma correction.
++ *   pow(vertex * texture * lightmap) is pow(vertex) * pow(texture) * pow(lightmap), so the caller corrects the
++ *   textures when uploading them, and this class the vertex and fog colors.
++ * - Vertices come from client memory: OpenGL ES 2.0 cannot map part of a buffer, and drivers for these GPUs
++ *   copy the vertices to their own command stream either way.
++ */
++class RendererGLES final : public RendererBackend {
++public:
++  RendererGLES() {
++    for (size_t i = 0; i < programs_.size(); i++) {
++      programs_[i] = build(i);
++    }
++
++    vertices_.resize(kMaxVertices);
++    indices_.reserve(kMaxVertices * 3);
++
++    dglBindBuffer(GL_ARRAY_BUFFER, 0);
++    dglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
++    attrib(0, 3, GL_FLOAT, GL_FALSE, offsetof(Vertex, pos));
++    attrib(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, offsetof(Vertex, color));
++    attrib(2, 2, GL_FLOAT, GL_FALSE, offsetof(Vertex, uv0));
++    attrib(3, 2, GL_FLOAT, GL_FALSE, offsetof(Vertex, uv1));
++
++    dglDepthFunc(GL_LEQUAL);
++    dglPolygonOffset(-1.0f, -1.0f);
++    setGammaCorrection(1.0f);
++    apply(true);
++  }
++
++  ~RendererGLES() override {
++    GLBeforeCall = nullptr;
++    for (auto const &program : programs_) {
++      dglDeleteProgram(program.id);
++    }
++  }
++
++  RendererGLES(RendererGLES const &) = delete;
++  RendererGLES &operator=(RendererGLES const &) = delete;
++
++  void setTransform(std::optional<glm::mat4x4> const &model, std::optional<glm::mat4x4> const &view,
++                    std::optional<glm::mat4x4> const &projection) override {
++    if ((!model || *model == model_) && (!view || *view == view_) && (!projection || *projection == projection_)) {
++      return;
++    }
++    model_ = model.value_or(model_);
++    view_ = view.value_or(view_);
++    projection_ = projection.value_or(projection_);
++    want_.transform++;
++  }
++
++  void setTextureEnabled(GLuint index, bool enabled) override {
++    unsigned const bit = 1u << index;
++    want_.variant = enabled ? (want_.variant | bit) : (want_.variant & ~bit);
++  }
++
++  void setFogEnabled(bool enabled) override {
++    want_.variant = enabled ? (want_.variant | kFog) : (want_.variant & ~kFog);
++  }
++
++  void setFogBorders(float nearz, float farz) override {
++    float const scale = farz != nearz ? 1.0f / (farz - nearz) : 0.0f;
++    if (fog_end_ != farz || fog_scale_ != scale) {
++      fog_end_ = farz;
++      fog_scale_ = scale;
++      want_.fog++;
++    }
++  }
++
++  void setFogColor(ddgr_color color) override {
++    if (fog_color_ != color) {
++      fog_color_ = color;
++      want_.fog++;
++    }
++  }
++
++  void setGammaCorrection(float gamma) override {
++    for (size_t i = 0; i < gamma_.size(); i++) {
++      gamma_[i] = static_cast<uint8_t>(std::lround(255.0f * std::pow(i / 255.0f, 1.0f / gamma)));
++    }
++    want_.fog++;
++  }
++
++  void setBlend(bool enabled) override { want_.blend = enabled; }
++  void setBlendFunc(GLenum src, GLenum dst) override {
++    want_.blend_src = src;
++    want_.blend_dst = dst;
++  }
++  void setDepthTest(bool enabled) override { want_.depth_test = enabled; }
++  void setDepthMask(bool enabled) override { want_.depth_mask = enabled; }
++  void setPolygonOffset(bool enabled) override { want_.polygon_offset = enabled; }
++
++  void draw(GLenum mode, PosColorUVVertex const *vertices, size_t count) override {
++    if (Vertex *out = add(mode, count)) {
++      for (size_t i = 0; i < count; i++) {
++        convert(out[i], vertices[i].pos, vertices[i].color);
++        out[i].uv0[0] = vertices[i].uv.s;
++        out[i].uv0[1] = vertices[i].uv.t;
++        out[i].uv1[0] = out[i].uv1[1] = 0.0f;
++      }
++    }
++  }
++
++  void draw(GLenum mode, PosColorUV2Vertex const *vertices, size_t count) override {
++    if (Vertex *out = add(mode, count)) {
++      for (size_t i = 0; i < count; i++) {
++        convert(out[i], vertices[i].pos, vertices[i].color);
++        out[i].uv0[0] = vertices[i].uv0.s;
++        out[i].uv0[1] = vertices[i].uv0.t;
++        out[i].uv1[0] = vertices[i].uv1.s;
++        out[i].uv1[1] = vertices[i].uv1.t;
++      }
++    }
++  }
++
++  void sync() override {
++    flush();
++    apply(false);
++  }
++
++  void present(GLuint texture) override {
++    flush();
++    State const saved = want_;
++    glm::mat4x4 const model = model_, view = view_, projection = projection_;
++
++    dglBindTexture(GL_TEXTURE_2D, texture);
++    setTransform(glm::mat4x4{1}, glm::mat4x4{1}, glm::mat4x4{1});
++    want_.variant = 1;
++    want_.blend = want_.depth_test = want_.polygon_offset = false;
++
++    std::array<PosColorUVVertex, 4> quad{};
++    for (size_t i = 0; i < quad.size(); i++) {
++      float const x = (i == 1 || i == 2) ? 1.0f : 0.0f;
++      float const y = i >= 2 ? 1.0f : 0.0f;
++      quad[i] = {vector{x * 2 - 1, y * 2 - 1, 0}, {1, 1, 1, 1}, {x, y, 0, 1}};
++    }
++    draw(GL_TRIANGLE_FAN, quad.data(), quad.size());
++    flush();
++
++    unsigned const transform = want_.transform;
++    want_ = saved;
++    want_.transform = transform;
++    setTransform(model, view, projection);
++  }
++
++  unsigned takeDrawCalls() override {
++    unsigned const calls = draw_calls_;
++    draw_calls_ = 0;
++    return calls;
++  }
++
++private:
++  static constexpr size_t kMaxVertices{4096};
++  static constexpr unsigned kFog{4}; // variant bits 0 and 1 are the textures
++
++  struct Vertex {
++    float pos[3];
++    uint8_t color[4];
++    float uv0[2];
++    float uv1[2];
++  };
++
++  struct State {
++    unsigned variant{};
++    unsigned transform{}; // these two are counters that change with the values
++    unsigned fog{};
++    GLenum blend_src{GL_ONE};
++    GLenum blend_dst{GL_ZERO};
++    bool blend{};
++    bool depth_test{};
++    bool depth_mask{true};
++    bool polygon_offset{};
++
++    bool operator==(State const &o) const {
++      return variant == o.variant && transform == o.transform && (fog == o.fog || !(variant & kFog)) &&
++             blend == o.blend && (!blend || (blend_src == o.blend_src && blend_dst == o.blend_dst)) &&
++             depth_test == o.depth_test && depth_mask == o.depth_mask && polygon_offset == o.polygon_offset;
++    }
++  };
++
++  struct Program {
++    GLuint id{};
++    GLint mvp{-1}, modelview{-1}, fog_range{-1}, fog_color{-1};
++    unsigned transform{~0u}, fog{~0u}; // what its uniforms were last set to
++  };
++
++  void attrib(GLuint index, GLint size, GLenum type, GLboolean normalized, size_t offset) {
++    dglEnableVertexAttribArray(index);
++    dglVertexAttribPointer(index, size, type, normalized, sizeof(Vertex),
++                           reinterpret_cast<uint8_t const *>(vertices_.data()) + offset);
++  }
++
++  static GLuint compile(GLenum type, std::string const &source) {
++    GLuint const id = dglCreateShader(type);
++    char const *text = source.c_str();
++    dglShaderSource(id, 1, &text, nullptr);
++    dglCompileShader(id);
++    GLint ok = 0;
++    dglGetShaderiv(id, GL_COMPILE_STATUS, &ok);
++    if (!ok) {
++      char log[1024]{};
++      dglGetShaderInfoLog(id, sizeof(log), nullptr, log);
++      throw std::runtime_error(std::string{"OpenGL ES shader: "} + log);
++    }
++    return id;
++  }
++
++  static Program build(unsigned variant) {
++    std::string defines;
++    if (variant & 1) {
++      defines += "#define TEXTURE0\n";
++    }
++    if (variant & 2) {
++      defines += "#define TEXTURE1\n";
++    }
++    if (variant & kFog) {
++      defines += "#define FOG\n";
++    }
++
++    Program program;
++    program.id = dglCreateProgram();
++    GLuint const vertex = compile(GL_VERTEX_SHADER, defines + R"(
++attribute vec3 in_pos;
++attribute vec4 in_color;
++attribute vec2 in_uv0;
++attribute vec2 in_uv1;
++uniform mat4 u_mvp;
++varying lowp vec4 v_color;
++#ifdef TEXTURE0
++varying highp vec2 v_uv0;
++#endif
++#ifdef TEXTURE1
++varying highp vec2 v_uv1;
++#endif
++#ifdef FOG
++uniform mat4 u_modelview;
++uniform vec2 u_fog_range; // end, 1 / (end - start)
++varying mediump float v_fog;
++#endif
++void main() {
++  gl_Position = u_mvp * vec4(in_pos, 1.0);
++  gl_PointSize = 1.0;
++  v_color = in_color;
++#ifdef TEXTURE0
++  v_uv0 = in_uv0;
++#endif
++#ifdef TEXTURE1
++  v_uv1 = in_uv1;
++#endif
++#ifdef FOG
++  v_fog = (u_fog_range.x - length(u_modelview * vec4(in_pos, 1.0))) * u_fog_range.y;
++#endif
++}
++)");
++    GLuint const fragment = compile(GL_FRAGMENT_SHADER, defines + R"(
++precision mediump float;
++varying lowp vec4 v_color;
++#ifdef TEXTURE0
++uniform sampler2D u_texture0;
++varying highp vec2 v_uv0;
++#endif
++#ifdef TEXTURE1
++uniform sampler2D u_texture1;
++varying highp vec2 v_uv1;
++#endif
++#ifdef FOG
++uniform lowp vec4 u_fog_color;
++varying mediump float v_fog;
++#endif
++void main() {
++  lowp vec4 color = v_color;
++#ifdef TEXTURE0
++  color *= texture2D(u_texture0, v_uv0);
++#endif
++#ifdef TEXTURE1
++  color *= texture2D(u_texture1, v_uv1);
++#endif
++#ifdef FOG
++  color = mix(u_fog_color, color, clamp(v_fog, 0.0, 1.0));
++#endif
++  gl_FragColor = color;
++}
++)");
++    dglAttachShader(program.id, vertex);
++    dglAttachShader(program.id, fragment);
++    dglBindAttribLocation(program.id, 0, "in_pos");
++    dglBindAttribLocation(program.id, 1, "in_color");
++    dglBindAttribLocation(program.id, 2, "in_uv0");
++    dglBindAttribLocation(program.id, 3, "in_uv1");
++    dglLinkProgram(program.id);
++    GLint ok = 0;
++    dglGetProgramiv(program.id, GL_LINK_STATUS, &ok);
++    if (!ok) {
++      char log[1024]{};
++      dglGetProgramInfoLog(program.id, sizeof(log), nullptr, log);
++      throw std::runtime_error(std::string{"OpenGL ES program: "} + log);
++    }
++    dglDeleteShader(vertex);
++    dglDeleteShader(fragment);
++
++    dglUseProgram(program.id);
++    program.mvp = dglGetUniformLocation(program.id, "u_mvp");
++    if (variant & 1) {
++      dglUniform1i(dglGetUniformLocation(program.id, "u_texture0"), 0);
++    }
++    if (variant & 2) {
++      dglUniform1i(dglGetUniformLocation(program.id, "u_texture1"), 1);
++    }
++    if (variant & kFog) {
++      program.modelview = dglGetUniformLocation(program.id, "u_modelview");
++      program.fog_range = dglGetUniformLocation(program.id, "u_fog_range");
++      program.fog_color = dglGetUniformLocation(program.id, "u_fog_color");
++    }
++    return program;
++  }
++
++  static void toggle(GLenum capability, bool enabled) {
++    if (enabled) {
++      dglEnable(capability);
++    } else {
++      dglDisable(capability);
++    }
++  }
++
++  // Makes OpenGL's state what want_ says. Nothing may be waiting to be drawn.
++  void apply(bool force) {
++    Program &program = programs_[want_.variant];
++    if (force || want_.variant != have_.variant) {
++      dglUseProgram(program.id);
++    }
++    if (program.transform != want_.transform) {
++      program.transform = want_.transform;
++      glm::mat4x4 const modelview = view_ * model_;
++      glm::mat4x4 const mvp = projection_ * modelview;
++      dglUniformMatrix4fv(program.mvp, 1, GL_FALSE, glm::value_ptr(mvp));
++      if (want_.variant & kFog) {
++        dglUniformMatrix4fv(program.modelview, 1, GL_FALSE, glm::value_ptr(modelview));
++      }
++    }
++    if ((want_.variant & kFog) && program.fog != want_.fog) {
++      program.fog = want_.fog;
++      dglUniform2f(program.fog_range, fog_end_, fog_scale_);
++      dglUniform4f(program.fog_color, gamma_[GR_COLOR_RED(fog_color_)] / 255.0f,
++                   gamma_[GR_COLOR_GREEN(fog_color_)] / 255.0f, gamma_[GR_COLOR_BLUE(fog_color_)] / 255.0f, 1.0f);
++    }
++    if (force || want_.blend != have_.blend) {
++      toggle(GL_BLEND, want_.blend);
++    }
++    if (force || want_.blend_src != have_.blend_src || want_.blend_dst != have_.blend_dst) {
++      dglBlendFunc(want_.blend_src, want_.blend_dst);
++    }
++    if (force || want_.depth_test != have_.depth_test) {
++      toggle(GL_DEPTH_TEST, want_.depth_test);
++    }
++    if (force || want_.depth_mask != have_.depth_mask) {
++      dglDepthMask(want_.depth_mask ? GL_TRUE : GL_FALSE);
++    }
++    if (force || want_.polygon_offset != have_.polygon_offset) {
++      toggle(GL_POLYGON_OFFSET_FILL, want_.polygon_offset);
++    }
++    have_ = want_;
++  }
++
++  // Makes room for a primitive, and returns where its vertices go.
++  Vertex *add(GLenum mode, size_t count) {
++    if (count == 0 || count > kMaxVertices || (mode == GL_TRIANGLE_FAN && count < 3)) {
++      return nullptr;
++    }
++    if (used_ > 0 && (mode != mode_ || used_ + count > kMaxVertices || !(want_ == have_))) {
++      flush();
++    }
++    if (used_ == 0) {
++      apply(false);
++      mode_ = mode;
++      pending_ = this;
++      GLBeforeCall = [] { pending_->flush(); };
++    }
++    if (mode == GL_TRIANGLE_FAN) {
++      for (size_t i = 2; i < count; i++) {
++        indices_.push_back(static_cast<uint16_t>(used_));
++        indices_.push_back(static_cast<uint16_t>(used_ + i - 1));
++        indices_.push_back(static_cast<uint16_t>(used_ + i));
++      }
++    }
++    Vertex *out = &vertices_[used_];
++    used_ += count;
++    return out;
++  }
++
++  void flush() {
++    if (used_ == 0) {
++      return;
++    }
++    GLBeforeCall = nullptr;
++    if (mode_ == GL_TRIANGLE_FAN) {
++      dglDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indices_.size()), GL_UNSIGNED_SHORT, indices_.data());
++    } else {
++      dglDrawArrays(mode_, 0, static_cast<GLsizei>(used_));
++    }
++    draw_calls_++;
++    used_ = 0;
++    indices_.clear();
++  }
++
++  static uint8_t to_byte(float value) {
++    // Written so that a NaN becomes 0
++    return value > 0.0f ? static_cast<uint8_t>(std::min(value, 1.0f) * 255.0f + 0.5f) : 0;
++  }
++
++  void convert(Vertex &out, vector const &pos, color_array const &color) const {
++    out.pos[0] = pos.x();
++    out.pos[1] = pos.y();
++    out.pos[2] = pos.z();
++    out.color[0] = gamma_[to_byte(color.r)];
++    out.color[1] = gamma_[to_byte(color.g)];
++    out.color[2] = gamma_[to_byte(color.b)];
++    out.color[3] = to_byte(color.a);
++  }
++
++  inline static RendererGLES *pending_{};
++
++  std::array<Program, 8> programs_{};
++  State want_{}, have_{};
++  glm::mat4x4 model_{1}, view_{1}, projection_{1};
++  float fog_end_{1}, fog_scale_{1};
++  ddgr_color fog_color_{};
++  std::array<uint8_t, 256> gamma_{};
++
++  std::vector<Vertex> vertices_;
++  std::vector<uint16_t> indices_;
++  size_t used_{};
++  GLenum mode_{GL_TRIANGLE_FAN};
++  unsigned draw_calls_{};
++};
+diff --git a/renderer/dyna_gl.h b/renderer/dyna_gl.h
+index 92d62e0..8f90bcd 100644
+--- a/renderer/dyna_gl.h
++++ b/renderer/dyna_gl.h
+@@ -18,9 +18,12 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <filesystem>
++#include <iterator>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <tuple>
+ #include <vector>
+ 
+@@ -61,12 +64,19 @@ inline void CheckError() {
+ #endif
+ }
+ 
++// Called before every OpenGL call when set. RendererGLES uses it to draw the polygons it has collected before
++// anything else changes the state they depend on.
++inline void (*GLBeforeCall)() = nullptr;
++
+ template <typename T> struct FnPtr;
+ template <typename Ret, typename... Args>
+ struct FnPtr<Ret GLFUNCCALL(Args...)> {
+   explicit FnPtr(std::string_view name, bool optional = false);
+ 
+   Ret operator()(Args... args) const {
++    if (GLBeforeCall) {
++      GLBeforeCall();
++    }
+     if constexpr (std::is_same_v<Ret, void>) {
+       fn_(args...);
+       CheckError();
+@@ -89,14 +99,20 @@ static module_t OpenGLDLLInst;
+ 
+ 
+ static std::vector<std::tuple<void **, std::string_view, bool>> inits_;
+-static void LoadGLFnPtrs() {
++static void LoadGLFnPtrs(bool es) {
++  // Not in OpenGL ES 2.0; the renderer does without them there
++  static constexpr std::string_view notInES[] = {
++      "glBindVertexArray", "glBlitFramebuffer", "glDeleteVertexArrays", "glGenVertexArrays",
++      "glGetStringi",      "glMapBufferRange",  "glMultiTexCoord4f",    "glUnmapBuffer",
++  };
++  // The list is kept: rend_Close() unloads the library, and it may be loaded elsewhere the next time
+   for (auto &[ptr, name, optional] : inits_) {
+     *ptr = SDL_GL_GetProcAddress(name.data());
+-    if (!*ptr && !optional) {
++    bool const missingOK = optional || (es && std::find(std::begin(notInES), std::end(notInES), name) != std::end(notInES));
++    if (!*ptr && !missingOK) {
+       throw std::runtime_error(std::string{"failed to find "} + name.data());
+     }
+   }
+-  inits_.clear();
+ }
+ 
+ template<typename Ret, typename... Args>
+@@ -150,6 +166,7 @@ DYNAEXTERN(glDepthFunc);
+ DYNAEXTERN(glDepthMask);
+ DYNAEXTERN(glDisable);
+ DYNAEXTERN(glDrawArrays);
++DYNAEXTERN(glDrawElements);
+ DYNAEXTERN(glEnable);
+ DYNAEXTERN(glEnableVertexAttribArray);
+ DYNAEXTERN(glFlush);
+@@ -177,6 +194,7 @@ DYNAEXTERN(glTexParameteri);
+ DYNAEXTERN(glTexSubImage2D);
+ DYNAEXTERN(glUniform1f);
+ DYNAEXTERN(glUniform1i);
++DYNAEXTERN(glUniform2f);
+ DYNAEXTERN(glUniform4f);
+ DYNAEXTERN(glUniformMatrix4fv);
+ DYNAEXTERN(glUnmapBuffer);
+@@ -192,6 +210,7 @@ DYNAEXTERN(glCheckFramebufferStatus);
+ DYNAEXTERN(glDeleteFramebuffers);
+ DYNAEXTERN(glDeleteRenderbuffers);
+ DYNAEXTERN(glFramebufferRenderbuffer);
++DYNAEXTERN(glFramebufferTexture2D);
+ DYNAEXTERN(glGenFramebuffers);
+ DYNAEXTERN(glGenRenderbuffers);
+ DYNAEXTERN(glRenderbufferStorage);
+-- 
+2.43.0
+

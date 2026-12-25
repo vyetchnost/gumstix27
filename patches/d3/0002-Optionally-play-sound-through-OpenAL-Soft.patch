@@ -1,0 +1,381 @@
+From cd829abaf649413eb40f5b64188667be57692541 Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Fri, 25 Dec 2026 06:09:42 -0700
+Subject: [PATCH 2/3] Optionally play sound through OpenAL Soft
+
+With D3_AUDIO_OPENAL=1 in the environment, game and movie sound go through
+OpenAL Soft, which pulls from the same SDL audio streams, instead of an SDL
+audio device. SDL's ALSA output underruns on slow single-core machines where
+OpenAL Soft with a few more periods plays cleanly.
+---
+ lib/openal_output.h    | 205 +++++++++++++++++++++++++++++++++++++++++
+ libmve/movie_sound.cpp |  27 +++++-
+ libmve/movie_sound.h   |   2 +
+ sndlib/sdlsound.cpp    |  33 +++++--
+ sndlib/sdlsound.h      |   4 +
+ 5 files changed, 258 insertions(+), 13 deletions(-)
+ create mode 100644 lib/openal_output.h
+
+diff --git a/lib/openal_output.h b/lib/openal_output.h
+new file mode 100644
+index 0000000..b4fd107
+--- /dev/null
++++ b/lib/openal_output.h
+@@ -0,0 +1,205 @@
++/*
++* Descent 3
++* Copyright (C) 2026 Descent Developers
++*
++* This program is free software: you can redistribute it and/or modify
++* it under the terms of the GNU General Public License as published by
++* the Free Software Foundation, either version 3 of the License, or
++* (at your option) any later version.
++*
++* This program is distributed in the hope that it will be useful,
++* but WITHOUT ANY WARRANTY; without even the implied warranty of
++* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++* GNU General Public License for more details.
++*
++* You should have received a copy of the GNU General Public License
++* along with this program.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#pragma once
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <utility>
++
++#include <SDL3/SDL.h>
++
++namespace D3 {
++
++/**
++ * Plays an SDL audio stream through OpenAL Soft instead of an SDL audio device, when the environment variable
++ * D3_AUDIO_OPENAL is set to 1. For systems where SDL's own output underruns (seen with ALSA on a single-core
++ * OMAP3); OpenAL Soft has its own buffering, set in its configuration file.
++ *
++ * The library is loaded when needed, so there is nothing to link against. It needs the AL_SOFT_callback_buffer
++ * extension (OpenAL Soft 1.22 and up).
++ */
++class OpenALOutput {
++public:
++  static bool Wanted() {
++    char const *value = std::getenv("D3_AUDIO_OPENAL");
++    return value && !std::strcmp(value, "1");
++  }
++
++  /// Creates the stream and what plays it, paused. Returns nullptr if OpenAL isn't available.
++  static std::unique_ptr<OpenALOutput> Open(SDL_AudioSpec const &spec) {
++    auto library = Library::Get();
++    if (!library) {
++      return nullptr;
++    }
++    SDL_AudioSpec output = spec;
++    output.format = SDL_AUDIO_S16;
++    SDL_AudioStream *stream = SDL_CreateAudioStream(&spec, &output);
++    if (!stream) {
++      return nullptr;
++    }
++    std::unique_ptr<OpenALOutput> self{new OpenALOutput(std::move(library), stream)};
++    int const format = spec.channels == 1 ? 0x1101 : 0x1103; // AL_FORMAT_MONO16, AL_FORMAT_STEREO16
++    Library &al = *self->library_;
++    al.GenBuffers(1, &self->buffer_);
++    al.BufferCallback(self->buffer_, format, spec.freq, Fill, stream);
++    al.GenSources(1, &self->source_);
++    al.Sourcei(self->source_, 0x1009 /* AL_BUFFER */, static_cast<int>(self->buffer_));
++    if (al.GetError() != 0) {
++      return nullptr;
++    }
++    return self;
++  }
++
++  ~OpenALOutput() {
++    library_->DeleteSources(1, &source_);
++    library_->DeleteBuffers(1, &buffer_);
++    SDL_DestroyAudioStream(stream_);
++  }
++
++  OpenALOutput(OpenALOutput const &) = delete;
++  OpenALOutput &operator=(OpenALOutput const &) = delete;
++
++  SDL_AudioStream *Stream() const { return stream_; }
++  void Play() { library_->SourcePlay(source_); }
++  void Pause() { library_->SourcePause(source_); }
++
++private:
++  using Callback = int (*)(void *user, void *data, int bytes);
++
++  // The library with an open device; shared by everything that plays, since a sound card may only open once.
++  struct Library {
++    void (*GenBuffers)(int, unsigned *){};
++    void (*DeleteBuffers)(int, unsigned const *){};
++    void (*GenSources)(int, unsigned *){};
++    void (*DeleteSources)(int, unsigned const *){};
++    void (*Sourcei)(unsigned, int, int){};
++    void (*SourcePlay)(unsigned){};
++    void (*SourcePause)(unsigned){};
++    int (*GetError)(){};
++    void (*BufferCallback)(unsigned, int, int, Callback, void *){};
++
++    static std::shared_ptr<Library> Get() {
++      static std::weak_ptr<Library> current;
++      if (auto library = current.lock()) {
++        return library;
++      }
++      auto library = std::make_shared<Library>();
++      if (!library->Load()) {
++        SDL_Log("OpenAL output is not available: %s", library->error_);
++        return nullptr;
++      }
++      current = library;
++      return library;
++    }
++
++    ~Library() {
++      if (context_) {
++        MakeContextCurrent_(nullptr);
++        DestroyContext_(context_);
++      }
++      if (device_) {
++        CloseDevice_(device_);
++      }
++      if (object_) {
++        SDL_UnloadObject(object_);
++      }
++    }
++
++  private:
++    template <typename Fn> bool Find(Fn &fn, char const *name) {
++      fn = reinterpret_cast<Fn>(SDL_LoadFunction(object_, name));
++      if (!fn) {
++        error_ = name;
++      }
++      return fn != nullptr;
++    }
++
++    bool Load() {
++#if defined(_WIN32)
++      object_ = SDL_LoadObject("OpenAL32.dll");
++#elif defined(__APPLE__)
++      object_ = SDL_LoadObject("libopenal.1.dylib");
++#else
++      object_ = SDL_LoadObject("libopenal.so.1");
++#endif
++      if (!object_) {
++        error_ = "library not found";
++        return false;
++      }
++      void *(*OpenDevice)(char const *){};
++      void *(*CreateContext)(void *, int const *){};
++      void *(*GetProcAddress)(char const *){};
++      if (!Find(GenBuffers, "alGenBuffers") || !Find(DeleteBuffers, "alDeleteBuffers") ||
++          !Find(GenSources, "alGenSources") || !Find(DeleteSources, "alDeleteSources") ||
++          !Find(Sourcei, "alSourcei") || !Find(SourcePlay, "alSourcePlay") || !Find(SourcePause, "alSourcePause") ||
++          !Find(GetError, "alGetError") || !Find(GetProcAddress, "alGetProcAddress") ||
++          !Find(OpenDevice, "alcOpenDevice") || !Find(CloseDevice_, "alcCloseDevice") ||
++          !Find(CreateContext, "alcCreateContext") || !Find(DestroyContext_, "alcDestroyContext") ||
++          !Find(MakeContextCurrent_, "alcMakeContextCurrent")) {
++        return false;
++      }
++      device_ = OpenDevice(nullptr);
++      if (!device_) {
++        error_ = "no device";
++        return false;
++      }
++      context_ = CreateContext(device_, nullptr);
++      if (!context_ || !MakeContextCurrent_(context_)) {
++        error_ = "no context";
++        return false;
++      }
++      BufferCallback = reinterpret_cast<decltype(BufferCallback)>(GetProcAddress("alBufferCallbackSOFT"));
++      if (!BufferCallback) {
++        error_ = "AL_SOFT_callback_buffer missing";
++        return false;
++      }
++      return true;
++    }
++
++    SDL_SharedObject *object_{};
++    void *device_{};
++    void *context_{};
++    char (*CloseDevice_)(void *){};
++    void (*DestroyContext_)(void *){};
++    char (*MakeContextCurrent_)(void *){};
++    char const *error_{"?"};
++  };
++
++  OpenALOutput(std::shared_ptr<Library> library, SDL_AudioStream *stream)
++      : library_{std::move(library)}, stream_{stream} {}
++
++  // Runs in OpenAL's mixer thread
++  static int Fill(void *user, void *data, int bytes) {
++    int const got = std::max(SDL_GetAudioStreamData(static_cast<SDL_AudioStream *>(user), data, bytes), 0);
++    if (got < bytes) {
++      // Returning less would end the source for good
++      std::memset(static_cast<char *>(data) + got, 0, bytes - got);
++    }
++    return bytes;
++  }
++
++  std::shared_ptr<Library> library_;
++  SDL_AudioStream *stream_;
++  unsigned buffer_{};
++  unsigned source_{};
++};
++
++} // namespace D3
+diff --git a/libmve/movie_sound.cpp b/libmve/movie_sound.cpp
+index 66349c5..d69592b 100644
+--- a/libmve/movie_sound.cpp
++++ b/libmve/movie_sound.cpp
+@@ -26,13 +26,20 @@ MovieSoundDevice::MovieSoundDevice(int sample_rate, uint16_t sample_size, uint8_
+   spec.format = (sample_size == 2) ? SDL_AUDIO_S16LE : SDL_AUDIO_U8;
+   spec.channels = channels;
+ 
+-  this->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
++  if (OpenALOutput::Wanted()) {
++    m_openal = OpenALOutput::Open(spec);
++  }
++  if (m_openal) {
++    this->stream = m_openal->Stream();
++  } else {
++    this->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
++  }
+   this->m_is_compressed = is_compressed;
+   this->m_sample_size = sample_size;
+ };
+ 
+ MovieSoundDevice::~MovieSoundDevice() {
+-  if (this->stream != nullptr) {
++  if (this->stream != nullptr && !m_openal) {
+     SDL_CloseAudioDevice(SDL_GetAudioStreamDevice(this->stream));
+   }
+ }
+@@ -41,9 +48,21 @@ void MovieSoundDevice::FillBuffer(char *buffer, int len) const { SDL_PutAudioStr
+ 
+ void MovieSoundDevice::SetVolume(float volume) const { SDL_SetAudioStreamGain(this->stream, volume); }
+ 
+-void MovieSoundDevice::Play() { SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(this->stream)); }
++void MovieSoundDevice::Play() {
++  if (m_openal) {
++    m_openal->Play();
++  } else {
++    SDL_ResumeAudioDevice(SDL_GetAudioStreamDevice(this->stream));
++  }
++}
+ 
+-void MovieSoundDevice::Stop() { SDL_PauseAudioDevice(SDL_GetAudioStreamDevice(this->stream)); }
++void MovieSoundDevice::Stop() {
++  if (m_openal) {
++    m_openal->Pause();
++  } else {
++    SDL_PauseAudioDevice(SDL_GetAudioStreamDevice(this->stream));
++  }
++}
+ 
+ void MovieSoundDevice::Lock() {}
+ 
+diff --git a/libmve/movie_sound.h b/libmve/movie_sound.h
+index 0a56f44..d3261c6 100644
+--- a/libmve/movie_sound.h
++++ b/libmve/movie_sound.h
+@@ -21,6 +21,7 @@
+ 
+ #include <SDL3/SDL_audio.h>
+ 
++#include "openal_output.h"
+ #include "sound_interface.h"
+ 
+ namespace D3 {
+@@ -29,6 +30,7 @@ namespace D3 {
+ class MovieSoundDevice : ISoundDevice {
+ private:
+   SDL_AudioStream* stream = nullptr;
++  std::unique_ptr<OpenALOutput> m_openal; // plays the stream instead of an SDL device, if wanted
+   uint16_t m_sample_size = 0;
+ 
+ public:
+diff --git a/sndlib/sdlsound.cpp b/sndlib/sdlsound.cpp
+index 1b92113..db2a400 100644
+--- a/sndlib/sdlsound.cpp
++++ b/sndlib/sdlsound.cpp
+@@ -96,15 +96,26 @@ int lnxsound::InitSoundLib(char mixer_type, oeApplication *sos, uint8_t max_soun
+   spec.format = SOUNDLIB_SAMPLE_SIZE == 8 ? SDL_AUDIO_U8 : SDL_AUDIO_S16;
+   spec.channels = SOUNDLIB_CHANNELS;
+ 
+-  this->sound_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, StreamAudio, &m_mixer); 
+-  this->sound_device = SDL_GetAudioStreamDevice(sound_stream);
+-  if (sound_device == 0) {
+-    strcpy(m_error_text, SDL_GetError());
+-    return false;
+-  }
++  if (D3::OpenALOutput::Wanted()) {
++    m_openal = D3::OpenALOutput::Open(spec);
++  }
++  if (m_openal) {
++    this->sound_stream = m_openal->Stream();
++    this->sound_device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK; // only to say that there is one
++    SDL_SetAudioStreamGetCallback(sound_stream, StreamAudio, &m_mixer);
++    m_openal->Play();
++    LOG_INFO << "Sound: playing through OpenAL";
++  } else {
++    this->sound_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, StreamAudio, &m_mixer); 
++    this->sound_device = SDL_GetAudioStreamDevice(sound_stream);
++    if (sound_device == 0) {
++      strcpy(m_error_text, SDL_GetError());
++      return false;
++    }
+ 
+-  LOG_INFO << "Sound: Hardware configured. Kicking off stream thread...";
+-  SDL_ResumeAudioDevice(sound_device);
++    LOG_INFO << "Sound: Hardware configured. Kicking off stream thread...";
++    SDL_ResumeAudioDevice(sound_device);
++  }
+ 
+   m_total_sounds_played = 0;
+   m_cur_sounds_played = 0;
+@@ -133,7 +144,11 @@ bool lnxsound::GetDeviceSettings(SDL_AudioDeviceID *device, uint32_t *freq, uint
+ // Cleans up after the Sound Library
+ void lnxsound::DestroySoundLib() {
+   if (sound_device) {
+-    SDL_CloseAudioDevice(sound_device);
++    if (m_openal) {
++      m_openal.reset();
++    } else {
++      SDL_CloseAudioDevice(sound_device);
++    }
+     sound_device = 0;
+   }
+ }
+diff --git a/sndlib/sdlsound.h b/sndlib/sdlsound.h
+index eadd26f..2b5bbbf 100644
+--- a/sndlib/sdlsound.h
++++ b/sndlib/sdlsound.h
+@@ -19,10 +19,13 @@
+ #ifndef __LINUX_DD_SOUND_H_
+ #define __LINUX_DD_SOUND_H_
+ 
++#include <memory>
++
+ #include <SDL3/SDL_audio.h>
+ 
+ #include "ssl_lib.h"
+ #include "mixer.h"
++#include "openal_output.h"
+ 
+ class sound_buffer_info;
+ 
+@@ -145,6 +148,7 @@ protected:
+ 
+   SDL_AudioDeviceID sound_device = 0;
+   SDL_AudioStream* sound_stream = nullptr;
++  std::unique_ptr<D3::OpenALOutput> m_openal; // plays sound_stream instead of an SDL device, if wanted
+   bool in_at_exit;
+   bool m_in_sound_frame;
+   bool m_pending_actions;
+-- 
+2.43.0
+
