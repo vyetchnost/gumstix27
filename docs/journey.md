@@ -182,6 +182,12 @@ plug a keyboard and mouse into the HOST port hub, and run `/opt/descent3/d3` fro
 (`-nointro` skips the movie, `-glstats` prints frame rates). Pilots, saved games and settings
 go to `~/.local/share/Outrage Entertainment/Descent 3/`.
 
+A gamepad or joystick has to be plugged in before the game starts. For a pilot created without
+it, use "reset to defaults" once in the game's joystick configuration. Gamepad defaults (PS4
+names): left stick turns and pitches, right stick rolls and slides up/down, R2/L2 forward and
+reverse, d-pad slides, R1/L1 fire primary and secondary, cross flare, circle afterburner,
+square/triangle next secondary/primary weapon, Share the map.
+
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
 
@@ -1168,6 +1174,13 @@ of the first level at 640×480 (`-glstats`, averages over 5 s) **20–36 fps, 27
 370–730 polygons a frame in 55–140 draw calls. The menus stay at 19.5 fps whether they draw 440
 or 1,270 polygons, so something other than the polygon count holds them there.
 
+**Gamepads.** A PS4 controller on USB needs no extra driver (`hid-generic`), but in the game no
+control was bound and the ship flew off by itself. Three causes, fixed in `0005`: a pilot created
+without a joystick keeps empty joystick bindings; as a plain joystick, the controller has its
+triggers on the axes that the game binds to roll and slide, and a trigger at rest reads as fully
+over; and assigning an axis took the first one that was over, which was always a trigger. The
+game now uses SDL's gamepad layout, and takes the axis that moves.
+
 `scripts/build-d3.sh` builds it in the trixie cross-build image into `out/d3/`; `D3=yes` puts it
 on the card as `/opt/descent3`.
 
@@ -1224,7 +1237,7 @@ on the card as `/opt/descent3`.
 - [x] Quake III Arena: ioquake3 + gl4es on the SGX530, 24.6 fps at 640×480, sound through
       OpenAL (2026-12-23).
 - [x] Descent 3: engine with our OpenGL ES 2.0 renderer on the SGX530, 27 fps on average in
-      the first level at 640×480; movies and sound (2026-12-25).
+      the first level at 640×480; movies, sound and a PS4 controller on USB (2026-12-25).
 - [x] U-Boot 2027: 512 MiB detected, NAND reads match the backup, USB host with storage and
       keyboard (2026-12-22).
 - [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.
@@ -1255,8 +1268,8 @@ on the card as `/opt/descent3`.
       uses software Hamming ECC; Linux 6.18 uses BCH8).
 - [ ] Possible: drop the `xloader/u-boot.bin` variant (only for the 2011 X-Loader in NAND,
       which the boot ROM never reaches while a card has `MLO`).
-- [ ] Descent 3: a joystick on the HOST port hub (the kernel has the generic USB HID driver, not
-      `xpad` for Xbox-type controllers).
+- [ ] Descent 3: try a flight stick (the kernel has the generic USB HID driver, not `xpad` for
+      Xbox-type controllers).
 - [ ] Possible, Descent 3: what limits the frame rate (20–36 fps in the first level).
 - [ ] Descent 3: offer the fixes upstream: 32-bit texture names, the movie decoder and movie
       sound (`patches/d3/0004`), perhaps the OpenGL ES 2.0 renderer.

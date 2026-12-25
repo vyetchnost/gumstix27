@@ -1,0 +1,355 @@
+From 09dc7c85a2ccb726b3fdb3dd3f42a523018c7fc4 Mon Sep 17 00:00:00 2001
+From: Andrey Vyetchnost <andrey.vyetchnost@gmail.com>
+Date: Fri, 25 Dec 2026 11:10:30 -0700
+Subject: [PATCH 5/5] Gamepads and joysticks: standard layout, no runaway axes
+
+- Use a controller that SDL knows as a gamepad through SDL's gamepad API, so
+  that its axes and buttons are in the same place whatever the make and the
+  driver. As a plain joystick, a PS4 controller has its triggers where the
+  defaults bind roll and slide, and a trigger rests at one end: the ship
+  never stopped. Both triggers together are one axis now, at 0 at rest, for
+  forward and reverse.
+- More default bindings with a gamepad: thrust, afterburner, weapon
+  selection, map.
+- When assigning an axis, take the one that moves, not the first one that is
+  over there already, like a throttle or a trigger at rest.
+- Open devices by their SDL 3 instance ID, not by their place in the list.
+---
+ Descent3/Controls.cpp  |  25 ++++++++++
+ ddio/sdlcontroller.cpp |  30 +++++++++---
+ ddio/sdlcontroller.h   |   3 ++
+ ddio/sdljoy.cpp        | 103 ++++++++++++++++++++++++++++++++++++++---
+ lib/joystick.h         |   5 ++
+ 5 files changed, 153 insertions(+), 13 deletions(-)
+
+diff --git a/Descent3/Controls.cpp b/Descent3/Controls.cpp
+index 57a55c8..8e9b1af 100644
+--- a/Descent3/Controls.cpp
++++ b/Descent3/Controls.cpp
+@@ -568,6 +568,31 @@ void InitControls() {
+ 
+   Control_system_init = true;
+ 
++  // A gamepad has its axes and buttons where we know them, so more of them can have a default
++  if (joy_IsGamepad()) {
++    for (auto &need : Controller_needs) {
++      switch (need.id) {
++      case ctfFORWARD_THRUSTAXIS:
++        need.value[0] = CT_Z_AXIS; // triggers
++        break;
++      case ctfAFTERBURN_BUTTON:
++        need.value[0] = 4; // east
++        break;
++      case ctfWPNSEL_SCYCLEBTN:
++        need.value[0] = 5; // west
++        break;
++      case ctfWPNSEL_PCYCLEBTN:
++        need.value[0] = 6; // north
++        break;
++      case ctfAUTOMAP_BUTTON:
++        need.value[0] = 9; // back
++        break;
++      default:
++        break;
++      }
++    }
++  }
++
+   Controller = CreateController(NUM_CONTROLLER_FUNCTIONS, Controller_needs);
+   if (Controller == nullptr)
+     Error(TXT_ERRUNINITCNT);
+diff --git a/ddio/sdlcontroller.cpp b/ddio/sdlcontroller.cpp
+index bceee26..6952581 100644
+--- a/ddio/sdlcontroller.cpp
++++ b/ddio/sdlcontroller.cpp
+@@ -131,6 +131,16 @@ void sdlgameController::poll() {
+       //	}
+     }
+   }
++
++  // Where the axes are when the player is asked to move one
++  if (!m_AxisRestValid && m_JoyActive) {
++    for (int ctl = 2; ctl < m_NumControls; ctl++) {
++      for (int axis = CT_X_AXIS; axis <= CT_V_AXIS; axis++) {
++        m_AxisRest[ctl][axis - 1] = get_axis_value(ctl, axis, ctAnalog);
++      }
++    }
++    m_AxisRestValid = true;
++  }
+ }
+ 
+ // toggles use of deadzone for controllers. ctl can be 0 to ???
+@@ -259,6 +269,7 @@ void sdlgameController::flush() {
+ 
+   ddio_KeyFlush();
+   ddio_MouseQueueFlush();
++  m_AxisRestValid = false;
+ 
+   // does real flush
+   mask_controllers(false, false);
+@@ -302,7 +313,11 @@ ct_config_data sdlgameController::get_controller_value(ct_type type_req) {
+     }
+     break;
+ 
+-  case ctAxis:
++  case ctAxis: {
++    // Not one that is over there already, like a throttle or a trigger at rest
++    auto const moved = [this](int ctl, int axis, float pos) {
++      return m_AxisRestValid && fabs(pos - m_AxisRest[ctl][axis - 1]) > 0.4f;
++    };
+     for (i = 2; i < m_NumControls; i++) {
+       float pos;
+       float limit;
+@@ -313,7 +328,7 @@ ct_config_data sdlgameController::get_controller_value(ct_type type_req) {
+                 : (m_ControlList[i].sens[CT_V_AXIS - 1] > 1.0f) ? 0.80f
+                                                                 : (m_ControlList[i].sens[CT_V_AXIS - 1] / 2);
+         pos = get_axis_value(i, CT_V_AXIS, ctAnalog);
+-        if (fabs(pos) > limit)
++        if (fabs(pos) > limit && moved(i, CT_V_AXIS, pos))
+           val = MAKE_CONFIG_DATA(ctl, CONTROLLER_CTL_VALUE(CT_V_AXIS, NULL_BINDING));
+       }
+       if (m_ControlList[i].flags & CTF_U_AXIS) {
+@@ -321,7 +336,7 @@ ct_config_data sdlgameController::get_controller_value(ct_type type_req) {
+                 : (m_ControlList[i].sens[CT_U_AXIS - 1] > 1.0f) ? 0.80f
+                                                                 : (m_ControlList[i].sens[CT_U_AXIS - 1] / 2);
+         pos = get_axis_value(i, CT_U_AXIS, ctAnalog);
+-        if (fabs(pos) > limit)
++        if (fabs(pos) > limit && moved(i, CT_U_AXIS, pos))
+           val = MAKE_CONFIG_DATA(ctl, CONTROLLER_CTL_VALUE(CT_U_AXIS, NULL_BINDING));
+       }
+       if (m_ControlList[i].flags & CTF_R_AXIS) {
+@@ -329,7 +344,7 @@ ct_config_data sdlgameController::get_controller_value(ct_type type_req) {
+                 : (m_ControlList[i].sens[CT_R_AXIS - 1] > 1.0f) ? 0.80f
+                                                                 : (m_ControlList[i].sens[CT_R_AXIS - 1] / 2);
+         pos = get_axis_value(i, CT_R_AXIS, ctAnalog);
+-        if (fabs(pos) > limit)
++        if (fabs(pos) > limit && moved(i, CT_R_AXIS, pos))
+           val = MAKE_CONFIG_DATA(ctl, CONTROLLER_CTL_VALUE(CT_R_AXIS, NULL_BINDING));
+       }
+       if (m_ControlList[i].flags & CTF_Z_AXIS) {
+@@ -337,7 +352,7 @@ ct_config_data sdlgameController::get_controller_value(ct_type type_req) {
+                 : (m_ControlList[i].sens[CT_Z_AXIS - 1] > 1.0f) ? 0.80f
+                                                                 : (m_ControlList[i].sens[CT_Z_AXIS - 1] / 2);
+         pos = get_axis_value(i, CT_Z_AXIS, ctAnalog);
+-        if (fabs(pos) > limit)
++        if (fabs(pos) > limit && moved(i, CT_Z_AXIS, pos))
+           val = MAKE_CONFIG_DATA(ctl, CONTROLLER_CTL_VALUE(CT_Z_AXIS, NULL_BINDING));
+       }
+       if (m_ControlList[i].flags & CTF_Y_AXIS) {
+@@ -345,7 +360,7 @@ ct_config_data sdlgameController::get_controller_value(ct_type type_req) {
+                 : (m_ControlList[i].sens[CT_Y_AXIS - 1] > 1.0f) ? 0.80f
+                                                                 : (m_ControlList[i].sens[CT_Y_AXIS - 1] / 2);
+         pos = get_axis_value(i, CT_Y_AXIS, ctAnalog);
+-        if (fabs(pos) > limit)
++        if (fabs(pos) > limit && moved(i, CT_Y_AXIS, pos))
+           val = MAKE_CONFIG_DATA(ctl, CONTROLLER_CTL_VALUE(CT_Y_AXIS, NULL_BINDING));
+       }
+       if (m_ControlList[i].flags & CTF_X_AXIS) {
+@@ -353,11 +368,12 @@ ct_config_data sdlgameController::get_controller_value(ct_type type_req) {
+                 : (m_ControlList[i].sens[CT_X_AXIS - 1] > 1.0f) ? 0.80f
+                                                                 : (m_ControlList[i].sens[CT_X_AXIS - 1] / 2);
+         pos = get_axis_value(i, CT_X_AXIS, ctAnalog);
+-        if (fabs(pos) > limit)
++        if (fabs(pos) > limit && moved(i, CT_X_AXIS, pos))
+           val = MAKE_CONFIG_DATA(ctl, CONTROLLER_CTL_VALUE(CT_X_AXIS, NULL_BINDING));
+       }
+     }
+     break;
++  }
+ 
+   case ctMouseAxis: {
+     float pos = 0.0f;
+diff --git a/ddio/sdlcontroller.h b/ddio/sdlcontroller.h
+index e5ec94c..32a150c 100644
+--- a/ddio/sdlcontroller.h
++++ b/ddio/sdlcontroller.h
+@@ -119,6 +119,9 @@ private:
+     float deadzone = 0;
+   } m_ControlList[CT_MAX_CONTROLLERS]; // the control list.
+ 
++  float m_AxisRest[CT_MAX_CONTROLLERS][CT_NUM_AXES]{}; // positions at the first poll after a flush
++  bool m_AxisRestValid = false;
++
+   struct ct_element {
+     ct_format format{};
+     int8_t ctl[CTLBINDS_PER_FUNC]{};
+diff --git a/ddio/sdljoy.cpp b/ddio/sdljoy.cpp
+index c9312d3..8d7c4f3 100644
+--- a/ddio/sdljoy.cpp
++++ b/ddio/sdljoy.cpp
+@@ -81,6 +81,7 @@
+ static int specificJoy = -1;
+ static struct {
+   SDL_Joystick *handle;
++  SDL_Gamepad *gamepad; // the same device, if SDL knows it as one
+   tJoyInfo caps;
+ } Joysticks[MAX_JOYSTICKS];
+ 
+@@ -93,6 +94,11 @@ static void joy_CloseStick(tJoystick joy);
+ //		if server_adr is valid, a link is opened to another machine with a controller.
+ static bool joy_InitStick(tJoystick joy, char *server_adr);
+ 
++//	opens a joystick as a gamepad
++static void joy_InitGamepad(tJoystick joy, SDL_JoystickID id);
++
++static inline uint32_t map_hat(Uint8 value);
++
+ //	---------------------------------------------------------------------------
+ //	functions
+ 
+@@ -100,7 +106,7 @@ static bool joy_InitStick(tJoystick joy, char *server_adr);
+ bool joy_Init() {
+   //	reinitialize joystick if already initialized.
+   joy_Close();
+-  if (!SDL_InitSubSystem(SDL_INIT_JOYSTICK)) {
++  if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) { // and joysticks
+     LOG_ERROR << "Could not initialize Joystick";
+     return false;
+   }
+@@ -128,7 +134,68 @@ void joy_Close() {
+   for (int i = 0; i < MAX_JOYSTICKS; i++) {
+     joy_CloseStick((tJoystick)i);
+   }
+-  SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
++  SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
++}
++
++static constexpr SDL_GamepadButton Gamepad_buttons[] = {
++    SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_SOUTH,
++    SDL_GAMEPAD_BUTTON_EAST,           SDL_GAMEPAD_BUTTON_WEST,          SDL_GAMEPAD_BUTTON_NORTH,
++    SDL_GAMEPAD_BUTTON_LEFT_STICK,     SDL_GAMEPAD_BUTTON_RIGHT_STICK,   SDL_GAMEPAD_BUTTON_BACK,
++    SDL_GAMEPAD_BUTTON_START,          SDL_GAMEPAD_BUTTON_GUIDE,
++};
++
++//	opens a joystick as a gamepad. As a plain joystick, its axes and buttons are in an order that depends on the
++//	make and the driver, and the triggers are axes that rest at one end: bound to a thrust or a turn, they never let go.
++static void joy_InitGamepad(tJoystick joy, SDL_JoystickID id) {
++  SDL_Gamepad *pad = SDL_OpenGamepad(id);
++  if (!pad) {
++    return;
++  }
++  Joysticks[joy].gamepad = pad;
++  Joysticks[joy].handle = SDL_GetGamepadJoystick(pad);
++
++  tJoyInfo caps{};
++  char const *name = SDL_GetGamepadName(pad);
++  strncpy(caps.name, name ? name : "Gamepad", sizeof(caps.name) - 1);
++  caps.num_btns = SDL_arraysize(Gamepad_buttons);
++  caps.axes_mask =
++      JOYFLAG_XVALID | JOYFLAG_YVALID | JOYFLAG_ZVALID | JOYFLAG_RVALID | JOYFLAG_VVALID | JOYFLAG_POVVALID;
++  caps.minx = caps.miny = caps.minz = caps.minr = caps.minu = caps.minv = -32767;
++  caps.maxx = caps.maxy = caps.maxz = caps.maxr = caps.maxu = caps.maxv = 32768;
++  Joysticks[joy].caps = caps;
++  LOG_INFO.printf("Joystick: %s, used as a gamepad.", caps.name);
++}
++
++static void joy_GetGamepadPos(SDL_Gamepad *pad, tJoyPos *pos) {
++  pos->x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
++  pos->y = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
++  pos->r = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
++  pos->v = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
++  // 0 at rest to 32767 each. Towards the negative is forward, as with a throttle.
++  pos->z = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) -
++           SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
++
++  Uint8 hat = SDL_HAT_CENTERED;
++  hat |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP) ? SDL_HAT_UP : 0;
++  hat |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) ? SDL_HAT_DOWN : 0;
++  hat |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT) ? SDL_HAT_LEFT : 0;
++  hat |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) ? SDL_HAT_RIGHT : 0;
++  pos->pov[0] = map_hat(hat);
++
++  for (size_t i = 0; i < SDL_arraysize(Gamepad_buttons); i++) {
++    if (SDL_GetGamepadButton(pad, Gamepad_buttons[i])) {
++      pos->buttons |= 1u << i;
++    }
++  }
++}
++
++bool joy_IsGamepad() {
++  for (auto const &stick : Joysticks) {
++    if (stick.handle) {
++      return stick.gamepad != nullptr;
++    }
++  }
++  return false;
+ }
+ 
+ //	initializes a joystick
+@@ -141,13 +208,30 @@ static bool joy_InitStick(tJoystick joy, char *server_adr) {
+   if (server_adr) {
+     return false;
+   }
+-  SDL_Joystick *stick = SDL_OpenJoystick(joy);
++  // Devices have an ID in SDL 3, which isn't their place in the list
++  int count = 0;
++  SDL_JoystickID *ids = SDL_GetJoysticks(&count);
++  SDL_JoystickID const id = ids && joy < count ? ids[joy] : 0;
++  SDL_free(ids);
++  if (!id) {
++    return false;
++  }
++
++  if (SDL_IsGamepad(id)) {
++    joy_InitGamepad(joy, id);
++    if (Joysticks[joy].gamepad) {
++      return true;
++    }
++  }
++
++  SDL_Joystick *stick = SDL_OpenJoystick(id);
+   Joysticks[joy].handle = stick;
+   if (stick) {
+     tJoyInfo caps;
+ 
+     memset(&caps, 0, (sizeof(caps)));
+-    strncpy(caps.name, SDL_GetJoystickNameForID(joy), sizeof(caps.name) - 1);
++    char const *name = SDL_GetJoystickName(stick);
++    strncpy(caps.name, name ? name : "", sizeof(caps.name) - 1);
+     caps.num_btns = SDL_GetNumJoystickButtons(stick);
+     int axes = SDL_GetNumJoystickAxes(stick);
+     switch (axes) {
+@@ -206,7 +290,12 @@ static bool joy_InitStick(tJoystick joy, char *server_adr) {
+ 
+ //  closes connection with controller.
+ static void joy_CloseStick(tJoystick joy) {
+-  SDL_CloseJoystick(Joysticks[joy].handle);
++  if (Joysticks[joy].gamepad) {
++    SDL_CloseGamepad(Joysticks[joy].gamepad); // and the joystick it belongs to
++  } else if (Joysticks[joy].handle) {
++    SDL_CloseJoystick(Joysticks[joy].handle);
++  }
++  Joysticks[joy].gamepad = nullptr;
+   Joysticks[joy].handle = nullptr;
+ }
+ 
+@@ -280,7 +369,9 @@ void joy_GetPos(tJoystick joy, tJoyPos *pos) {
+ 
+   //	retrieve joystick info from the net, or locally.
+   stick = Joysticks[joy].handle;
+-  if (stick) {
++  if (Joysticks[joy].gamepad) {
++    joy_GetGamepadPos(Joysticks[joy].gamepad, pos);
++  } else if (stick) {
+     uint32_t mask;
+ 
+     mask = Joysticks[joy].caps.axes_mask;
+diff --git a/lib/joystick.h b/lib/joystick.h
+index b0d07e4..656eeb2 100644
+--- a/lib/joystick.h
++++ b/lib/joystick.h
+@@ -153,6 +153,11 @@ void joy_GetRawPos(tJoystick joy, tJoyPos *pos);
+ //	returns true if joystick valid
+ bool joy_IsValid(tJoystick joy);
+ 
++//	returns true if the first joystick is a gamepad, which has the same axes and buttons whatever its make:
++//		X, Y: left stick; R, V: right stick; Z: left trigger (+, reverse) and right trigger (-, forward); hat: d-pad
++//		buttons from 1: right and left shoulder, south, east, west, north, left and right stick, back, start, guide
++bool joy_IsGamepad();
++
+ // run by ddio_Frame
+ void ddio_InternalJoyFrame();
+ 
+-- 
+2.43.0
+
