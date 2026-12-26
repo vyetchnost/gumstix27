@@ -4,6 +4,10 @@ A Gumstix Overo Fire (OMAP3530, 512 MB RAM, 512 MB NAND, Wi2Wi W3CBW003C WiFi/Bl
 on a Tobi expansion board, brought from its 2010–2011 software to a current stack:
 U-Boot 2027.01, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
+The Tobi is PCB30002 **R3564** (silkscreen on the underside, partly under a label: `WO 50869`,
+`15-32`, `BRD30002`); Gumstix's document for that revision:
+[PCB30002.pdf](https://pubs.gumstix.com/boards/TOBI/PCB30002-R3564/PCB30002.pdf).
+
 ## Where it stands (2026-12-25)
 
 | | Stock image (on NAND / first SD card) | Now (SD card built from this repo) |
@@ -1292,4 +1296,5 @@ on the card as `/opt/descent3`.
       the boot-time trigger is still unknown (see 2026-12-17).
 - [ ] Last: dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
-      Compare the PHY and MUSB register setup with the working 2.6.34 kernel.
+      Compare the PHY and MUSB register setup with the working 2.6.34 kernel, and check the ID pin
+      and VBUS wiring in the Tobi's R3564 schematic.
