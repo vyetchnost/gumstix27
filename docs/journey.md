@@ -5,8 +5,10 @@ on a Tobi expansion board, brought from its 2010–2011 software to a current st
 U-Boot 2027.01, Linux 6.18 LTS and Debian 13 (trixie), all built on an Apple Silicon Mac.
 
 The Tobi is PCB30002 **R3564** (silkscreen on the underside, partly under a label: `WO 50869`,
-`15-32`, `BRD30002`); Gumstix's document for that revision:
-[PCB30002.pdf](https://pubs.gumstix.com/boards/TOBI/PCB30002-R3564/PCB30002.pdf).
+`15-32`, `BRD30002`: work order, built in week 32 of 2015, assembly). Schematic for that
+revision: [PCB30002.pdf](https://pubs.gumstix.com/boards/TOBI/PCB30002-R3564/PCB30002.pdf), kept
+outside the repo with the Eagle files (`PCB30002.sch.xml` lists every net and can be searched).
+No schematic of the Overo itself turned up on Gumstix's site, only drawings and a one-page summary.
 
 ## Where it stands (2026-12-25)
 
@@ -1218,6 +1220,8 @@ on the card as `/opt/descent3`.
   at the sound card and CPU load; if not, at the program.
 - **Porting x86 code**: plain `char` is unsigned on Linux for ARM (`-fsigned-char` makes it
   signed), and GL object names can be any 32-bit number.
+- **The Tobi can't detect a monitor being plugged in**: the HDMI connector's hot-plug pin isn't
+  wired (R3564 schematic). The monitor's EDID can still be read, over I2C3.
 - `head -2 /sys/kernel/debug/mmc1/regs` shows whether the WiFi controller polls or uses interrupts.
 
 ## Completed
@@ -1294,7 +1298,26 @@ on the card as `/opt/descent3`.
 - [ ] Bluetooth: the chip faults on its first command when attached during boot (CSR fault
       0x37 in a vendor event, then hardware error 0xfe). Worked around by attaching at 70 s;
       the boot-time trigger is still unknown (see 2026-12-17).
+- [ ] Later, Bluetooth in the kernel instead of `hciattach` (parked on 2026-12-27: Bluetooth is
+      stable, and the kernel series comes first). Andreas Kemnade pointed to his 2018 RFC,
+      [H4 devices through serdev and the device tree](https://lore.kernel.org/linux-bluetooth/20181110232034.17277-1-andreas@kemnade.info/)
+      (78 lines in `hci_h4.c`, `wi2wi,w2cbw003-bluetooth`; never merged, and no serdev in
+      `hci_h4.c` on master as of 2026-12-27). What ours needs on top:
+      - Reset: `reset-gpios` (gpio_164), pulsed in probe.
+      - Speed: the RFC uses one speed for both the start and normal operation (`speed`, 3,000,000
+        by default). Ours starts at 115,200, so two speeds, and a `set_baudrate` that sends the
+        CSR command (`hciattach` reads the chip's build ID first, or the switch fails). In a
+        protocol struct of its own: plain H4 is shared with `hciattach`.
+      - An HCI Reset after the switch, which may also cure the fault at boot.
+      - The standard properties `max-speed` and `uart-has-rtscts` instead of `speed` and `flow`, a
+        binding document, and a build without `CONFIG_SERIAL_DEV_BUS` (the RFC registers its
+        driver unconditionally).
+      - With the port claimed in the device tree, `/dev/ttyS1` and `overo-bluetooth.service` go
+        away, which reviewers may see as breaking existing Overo setups.
 - [ ] Last: dual-role OTG on 6.18 with the TWL4030: the ID-ground path in `omap2430` never starts a
       host session from `b_idle`, and with that patched the device's connect is still not seen.
-      Compare the PHY and MUSB register setup with the working 2.6.34 kernel, and check the ID pin
-      and VBUS wiring in the Tobi's R3564 schematic.
+      Compare the PHY and MUSB register setup with the working 2.6.34 kernel. The Tobi isn't
+      the limit (R3564 schematic, 2026-12-27): J1 is a Mini-AB with its ID pin wired straight to the
+      Overo's `USBOTG_ID`, and VBUS straight to `USBOTG_VBUS` through a ferrite bead (FB15), with no
+      power switch, so the TWL4030 has to supply it. Worth measuring: C9 and C27 put 9.4 µF on
+      VBUS, over the 6.5 µF that the OTG specification allows, so it rises and falls slowly.
