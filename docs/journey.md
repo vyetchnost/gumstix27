@@ -192,7 +192,9 @@ A gamepad or joystick has to be plugged in before the game starts. For a pilot c
 it, use "reset to defaults" once in the game's joystick configuration. Gamepad defaults (PS4
 names): left stick turns and pitches, right stick rolls and slides up/down, R2/L2 forward and
 reverse, d-pad slides, R1/L1 fire primary and secondary, cross flare, circle afterburner,
-square/triangle next secondary/primary weapon, Share the map.
+square/triangle next secondary/primary weapon, Share the map. Logitech X52 (Pro): stick turns
+and pitches, twist rolls, hat slides, trigger and launch button fire primary and secondary;
+assign the throttle to forward by hand if wanted. Its knobs and slider do nothing by default.
 
 **Audio jacks.** Nothing to do: `alsa-restore` applies the saved mixer settings at boot.
 Adjust with `alsamixer` and keep changes with `alsactl store`.
@@ -1187,6 +1189,11 @@ triggers on the axes that the game binds to roll and slide, and a trigger at res
 over; and assigning an axis took the first one that was over, which was always a trigger. The
 game now uses SDL's gamepad layout, and takes the axis that moves.
 
+**Logitech X52 Pro** (2026-12-27). The trigger didn't fire, and the ship drifted to the right.
+The stick has 39 buttons and the game room for 32: assigning a button read past the end of the
+list, where the trigger's start time is, and bound the trigger to a "button 33" that never fires.
+The drift was a throttle knob, which the defaults use for roll or slide. Both in `0006`.
+
 `scripts/build-d3.sh` builds it in the trixie cross-build image into `out/d3/`; `D3=yes` puts it
 on the card as `/opt/descent3`.
 
@@ -1245,7 +1252,8 @@ on the card as `/opt/descent3`.
 - [x] Quake III Arena: ioquake3 + gl4es on the SGX530, 24.6 fps at 640×480, sound through
       OpenAL (2026-12-23).
 - [x] Descent 3: engine with our OpenGL ES 2.0 renderer on the SGX530, 27 fps on average in
-      the first level at 640×480; movies, sound and a PS4 controller on USB (2026-12-25).
+      the first level at 640×480; movies and sound (2026-12-25); PS4 controller and
+      Logitech X52 Pro on USB (2026-12-27).
 - [x] U-Boot 2027: 512 MiB detected, NAND reads match the backup, USB host with storage and
       keyboard (2026-12-22).
 - [x] Patches 0001 (WiFi nReset) and 0002 (CPU supply) sent upstream with `b4`.
@@ -1276,8 +1284,8 @@ on the card as `/opt/descent3`.
       uses software Hamming ECC; Linux 6.18 uses BCH8).
 - [ ] Possible: drop the `xloader/u-boot.bin` variant (only for the 2011 X-Loader in NAND,
       which the boot ROM never reaches while a card has `MLO`).
-- [ ] Descent 3: try a flight stick (the kernel has the generic USB HID driver, not `xpad` for
-      Xbox-type controllers).
+- [ ] Descent 3: possibly some lag with the X52 Pro (2026-12-27); find out whether it's the frame
+      rate or the controls. (Xbox-type controllers would need `xpad` in the kernel.)
 - [ ] Possible, Descent 3: what limits the frame rate (20–36 fps in the first level).
 - [ ] Descent 3: offer the fixes upstream: 32-bit texture names, the movie decoder and movie
       sound (`patches/d3/0004`), perhaps the OpenGL ES 2.0 renderer.
